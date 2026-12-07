@@ -1,0 +1,2319 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Controle de Frequência</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.umd.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com data: blob:; img-src 'self' data: blob:; connect-src 'self' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://cdnjs.cloudflare.com;">
+<style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{background:#f1f5f9;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;user-select:none;-webkit-user-select:none}input,textarea,select{user-select:text;-webkit-user-select:text}</style>
+</head>
+<body class="text-slate-800">
+<div id="root"></div>
+<script>
+const {useState,useEffect,useMemo,useCallback,useRef}=React;
+const html=htm.bind(React.createElement);
+
+/* ---------- Sincronização entre abas e controle de concorrência ---------- */
+const syncChannel=('BroadcastChannel' in window)?new BroadcastChannel('diario_escolar_sync'):null;
+const notifySync=(scope='all',meta={})=>{
+  if(syncChannel)try{syncChannel.postMessage({scope,meta,ts:Date.now()})}catch(e){}
+};
+async function withDbLock(name,fn){
+  if(navigator.locks&&navigator.locks.request){
+    return navigator.locks.request('diario_escolar:'+name,{mode:'exclusive'},fn);
+  }
+  return fn();
+}
+
+/* ---------- Banco local (IndexedDB v2 com Índices e Batch) ---------- */
+const KEYS={professores:'id',turmas:'id',alunos:'id',chamadas:'key',meta:'k',auditoria:'id',aqvs:'id'};
+let db;
+const P=r=>new Promise((ok,no)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const TX=tx=>new Promise((ok,no)=>{tx.oncomplete=()=>ok();tx.onerror=()=>no(tx.error);tx.onabort=()=>no(tx.error)});
+const DB={
+  open:()=>new Promise((ok,no)=>{
+    const q=indexedDB.open('diario_escolar',4);
+    q.onupgradeneeded=e=>{
+      const d=q.result;
+      const ALL_KEYS={...KEYS,aqvs:'id'};
+      for(const s in ALL_KEYS){
+        if(!d.objectStoreNames.contains(s)){
+          d.createObjectStore(s,{keyPath:ALL_KEYS[s],autoIncrement:ALL_KEYS[s]==='id'});
+        }
+      }
+      const cs=e.target.transaction.objectStore('chamadas');
+      if(!cs.indexNames.contains('by_sessao'))cs.createIndex('by_sessao',['turmaId','data','periodo'],{unique:false});
+      if(!cs.indexNames.contains('by_turma_data'))cs.createIndex('by_turma_data',['turmaId','data'],{unique:false});
+      if(!cs.indexNames.contains('by_aluno'))cs.createIndex('by_aluno','alunoId',{unique:false});
+    };
+    q.onblocked=()=>{
+      console.warn('Upgrade do IndexedDB aguardando fechamento de outras abas.');
+    };
+    q.onsuccess=()=>{
+      db=q.result;
+      db.onversionchange=()=>db.close();
+      ok();
+    };
+    q.onerror=()=>no(q.error);
+  }),
+  st:(s,m='readonly')=>db.transaction(s,m).objectStore(s),
+  all:s=>P(DB.st(s).getAll()),
+  put:(s,v)=>P(DB.st(s,'readwrite').put(v)),
+  del:(s,k)=>P(DB.st(s,'readwrite').delete(k)),
+  clear:s=>P(DB.st(s,'readwrite').clear()),
+  getChamadasTurmaData:(turmaId,data)=>P(
+    DB.st('chamadas').index('by_turma_data').getAll(IDBKeyRange.only([+turmaId,data]))
+  ),
+  batchChamadas:async(puts=[],dels=[])=>{
+    const tx=db.transaction('chamadas','readwrite');
+    const st=tx.objectStore('chamadas');
+    for(const k of dels)st.delete(k);
+    for(const item of puts)st.put(item);
+    await TX(tx);
+  },
+  batchPut:async(storeName,items=[])=>{
+    if(!items.length)return;
+    const tx=db.transaction(storeName,'readwrite');
+    const st=tx.objectStore(storeName);
+    for(const item of items)st.put(item);
+    await TX(tx);
+  }
+};
+
+async function seed(){
+  if(await P(DB.st('meta').get('seed')))return;
+  const pr=[];for(const n of['Prof. Carlos Almeida','Profa. Mariana Souza'])pr.push(await DB.put('professores',{nome:n}));
+  const t1=await DB.put('turmas',{nome:'1º Ano A - Ensino Médio',profIds:[pr[0]]});
+  const t2=await DB.put('turmas',{nome:'2º Ano B - Técnico',profIds:[pr[1]]});
+  const al=[['Ana Beatriz Lima',t1],['Bruno Henrique Costa',t1],['Camila Ferreira',t1],['Daniel Oliveira',t1],['Eduarda Martins',t1],
+            ['Felipe Santos',t2],['Gabriela Rocha',t2],['Heitor Pereira',t2],['Isabela Nunes',t2],['João Pedro Ribeiro',t2]];
+  let i=1;for(const[n,t]of al)await DB.put('alunos',{nome:n,matricula:'2026'+String(i++).padStart(3,'0'),turmaId:t});
+  await DB.put('meta',{k:'seed',v:1});
+}
+
+async function loadBase(){
+  const o={};
+  for(const s of['professores','turmas','alunos','aqvs'])o[s]=await DB.all(s);
+  return o;
+}
+async function loadAllBackup(){
+  const o=await loadBase();
+  o.chamadas=await DB.all('chamadas');
+  o.auditoria=await DB.all('auditoria');
+  return o;
+}
+
+/* ---------- Utilidades ---------- */
+const hoje=()=>new Date().toLocaleDateString('sv-SE');
+const dm=d=>d.slice(8)+'/'+d.slice(5,7);
+const dmy=d=>d.slice(8)+'/'+d.slice(5,7)+'/'+d.slice(0,4);
+const norm=s=>String(s).trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'');
+function useDebounced(val,delay=250){
+  const [d,setD]=useState(val);
+  useEffect(()=>{const id=setTimeout(()=>setD(val),delay);return()=>clearTimeout(id)},[val,delay]);
+  return d;
+}
+function baixar(blob,nome){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=nome;document.body.appendChild(a);a.click();a.remove()}
+function baixarXlsx(aoa,nome){const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(aoa),'Planilha');
+  baixar(new Blob([XLSX.write(wb,{type:'array',bookType:nome.endsWith('.csv')?'csv':'xlsx'})]),nome)}
+function baixarPdf(titulo,sub,head,body,nome){
+  const doc=new window.jspdf.jsPDF({orientation:'landscape',unit:'pt',format:'a4'});
+  doc.setFontSize(16);doc.setTextColor(49,46,129);doc.text(titulo,40,42);
+  doc.setFontSize(9);doc.setTextColor(100);doc.text(sub+'  |  Emitido em '+new Date().toLocaleString('pt-BR'),40,58);
+  doc.autoTable({startY:70,head:[head],body,styles:{fontSize:8,cellPadding:4,overflow:'linebreak'},headStyles:{fillColor:[49,46,129]},alternateRowStyles:{fillColor:[241,245,249]},margin:{left:40,right:40,bottom:36}});
+  const n=doc.getNumberOfPages(),h=doc.internal.pageSize.getHeight(),w=doc.internal.pageSize.getWidth();
+  for(let i=1;i<=n;i++){doc.setPage(i);doc.setFontSize(8);doc.setTextColor(120);doc.text('Controle de Frequencia  |  Pagina '+i+' de '+n,w-40,h-18,{align:'right'})}
+  baixar(doc.output('blob'),nome);
+}
+const inp='w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-base focus:outline-none focus:ring-2 focus:ring-indigo-500';
+const btn='rounded-lg px-4 py-2.5 font-semibold text-sm transition active:scale-95 ';
+const pri=btn+'bg-indigo-700 text-white hover:bg-indigo-800';
+const sec=btn+'bg-white border border-slate-300 text-slate-700 hover:bg-slate-50';
+const dan=btn+'bg-red-600 text-white hover:bg-red-700';
+const amb=btn+'bg-amber-600 text-white hover:bg-amber-700';
+const card='bg-white rounded-xl shadow-sm border border-slate-200 p-4 sm:p-5';
+
+
+/* ---------- Camada de Segurança Avançada (PBKDF2 + Salt, Lockout, Hash Chain e AES-GCM) ---------- */
+const hexOf=buf=>[...new Uint8Array(buf)].map(x=>x.toString(16).padStart(2,'0')).join('');
+const fromHex=h=>new Uint8Array((h.match(/.{1,2}/g)||[]).map(b=>parseInt(b,16)));
+const genSalt=()=>{const b=new Uint8Array(16);crypto.getRandomValues(b);return hexOf(b)};
+
+async function hashPasswordPBKDF2(plain,saltHex=null){
+  const salt=saltHex||genSalt();
+  try{
+    const keyMat=await crypto.subtle.importKey('raw',new TextEncoder().encode(plain),'PBKDF2',false,['deriveBits']);
+    const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:fromHex(salt),iterations:100000,hash:'SHA-256'},keyMat,256);
+    return `pbkdf2$100000$${salt}$${hexOf(bits)}`;
+  }catch(e){
+    const legacy=await sha(salt+':'+plain);
+    return `sha256$${salt}$${legacy}`;
+  }
+}
+
+async function verifyPassword(plain,storedHash){
+  if(!storedHash)return false;
+  if(storedHash.startsWith('pbkdf2$')){
+    const parts=storedHash.split('$');
+    if(parts.length!==4)return false;
+    const calc=await hashPasswordPBKDF2(plain,parts[2]);
+    return calc===storedHash;
+  }
+  if(storedHash.startsWith('sha256$')){
+    const parts=storedHash.split('$');
+    return (await sha(parts[1]+':'+plain))===parts[2];
+  }
+  return (await sha(plain))===storedHash;
+}
+
+/* Proteção contra Força Bruta (Lockout Progressivo) */
+const authAttempts=new Map();
+function checkRateLimit(bucket){
+  const st=authAttempts.get(bucket);
+  if(!st)return 0;
+  const rem=Math.ceil((st.until-Date.now())/1000);
+  return rem>0?rem:0;
+}
+function registerAuthFailure(bucket){
+  const prev=authAttempts.get(bucket)||{fails:0,until:0};
+  const fails=prev.fails+1;
+  let penalty=0;
+  if(fails>=3){
+    penalty=Math.min(300,30*Math.pow(2,fails-3));
+  }
+  authAttempts.set(bucket,{fails,until:Date.now()+penalty*1000});
+  return {fails,penalty};
+}
+function clearAuthFailures(bucket){authAttempts.delete(bucket)}
+
+async function getAdminHash(){
+  const reg=await P(DB.st('meta').get('admin_hash'));
+  if(reg&&reg.v)return reg.v;
+  const h=await hashPasswordPBKDF2('123456');
+  await DB.put('meta',{k:'admin_hash',v:h});
+  return h;
+}
+async function verifyAdminPass(plain){
+  const stored=await getAdminHash();
+  const ok=await verifyPassword(plain,stored);
+  if(ok&&!stored.startsWith('pbkdf2$')){
+    await DB.put('meta',{k:'admin_hash',v:await hashPasswordPBKDF2(plain)});
+  }
+  return ok;
+}
+async function signRecord(tipo,obj){
+  const clean={};
+  for(const k of Object.keys(obj).sort()){
+    if(k==='_sig'||k==='_updatedBy'||k==='_updatedAt')continue;
+    clean[k]=obj[k];
+  }
+  return sha('sig-v2:'+tipo+':'+JSON.stringify(clean));
+}
+
+/* Cadeia de Hash (Hash Chain) no Log de Auditoria */
+async function logAudit(ator,acao,detalhe){
+  try{
+    await withDbLock('auditoria_chain',async()=>{
+      const head=await P(DB.st('meta').get('audit_head'));
+      const prevHash=head?.v||'GENESIS';
+      const ts=new Date().toISOString();
+      const entryHash=await sha(`${prevHash}|${ts}|${ator||'Sistema'}|${acao}|${detalhe}`);
+      await DB.put('auditoria',{
+        ts,
+        ator:ator||'Sistema',
+        acao,
+        detalhe,
+        prevHash,
+        hash:entryHash
+      });
+      await DB.put('meta',{k:'audit_head',v:entryHash});
+    });
+  }catch(e){console.error('Erro auditoria:',e)}
+}
+
+async function verifyAuditChain(){
+  const logs=(await DB.all('auditoria')).sort((a,b)=>(a.id||0)-(b.id||0));
+  let expectedPrev='GENESIS',broken=0,unlinked=0;
+  for(const l of logs){
+    if(!l.hash){unlinked++;continue}
+    const calc=await sha(`${l.prevHash}|${l.ts}|${l.ator}|${l.acao}|${l.detalhe}`);
+    if(l.prevHash!==expectedPrev||calc!==l.hash)broken++;
+    expectedPrev=l.hash;
+  }
+  return {total:logs.length,broken,unlinked};
+}
+
+/* Criptografia AES-256-GCM para Backup */
+async function encryptBackupPayload(jsonStr,passphrase){
+  const salt=new Uint8Array(16),iv=new Uint8Array(12);
+  crypto.getRandomValues(salt);crypto.getRandomValues(iv);
+  const km=await crypto.subtle.importKey('raw',new TextEncoder().encode(passphrase),'PBKDF2',false,['deriveKey']);
+  const aesKey=await crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:100000,hash:'SHA-256'},km,{name:'AES-GCM',length:256},false,['encrypt']);
+  const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv},aesKey,new TextEncoder().encode(jsonStr));
+  return JSON.stringify({encrypted:true,alg:'AES-256-GCM',salt:hexOf(salt),iv:hexOf(iv),data:hexOf(cipher)});
+}
+async function decryptBackupPayload(wrapper,passphrase){
+  const km=await crypto.subtle.importKey('raw',new TextEncoder().encode(passphrase),'PBKDF2',false,['deriveKey']);
+  const aesKey=await crypto.subtle.deriveKey({name:'PBKDF2',salt:fromHex(wrapper.salt),iterations:100000,hash:'SHA-256'},km,{name:'AES-GCM',length:256},false,['decrypt']);
+  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:fromHex(wrapper.iv)},aesKey,fromHex(wrapper.data));
+  return new TextDecoder().decode(plain);
+}
+
+function ModalAdminAuth({open,titulo,descricao,onSuccess,onCancel}){
+  const [pass,setPass]=useState(''),[err,setErr]=useState(''),[busy,setBusy]=useState(false);
+  useEffect(()=>{if(open){setPass('');setErr('')}},[open]);
+  if(!open)return null;
+  async function confirmar(e){
+    e.preventDefault();
+    const wait=checkRateLimit('admin_modal');
+    if(wait>0)return setErr(`Muitas tentativas incorretas. Aguarde ${wait}s para tentar novamente.`);
+    if(!pass)return setErr('Informe a senha do administrador.');
+    setBusy(true);
+    const ok=await verifyAdminPass(pass);
+    setBusy(false);
+    if(!ok){
+      const {penalty}=registerAuthFailure('admin_modal');
+      await logAudit('Segurança','FALHA_AUTORIZACAO_ADMIN',`Senha administrativa incorreta em: ${titulo||'Operação protegida'}`);
+      return setErr(penalty?`Senha incorreta. Bloqueado por ${penalty}s.`:'Senha do administrador incorreta.');
+    }
+    clearAuthFailures('admin_modal');
+    onSuccess();
+  }
+  return html`<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-4 backdrop-blur-[1px]" role="dialog" aria-modal="true" onClick=${()=>!busy&&onCancel()}>
+    <form onSubmit=${confirmar} class="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl border border-slate-200" onClick=${e=>e.stopPropagation()}>
+      <div class="flex items-start gap-3">
+        <div class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-indigo-800 text-xl">🔐</div>
+        <div class="flex-1">
+          <h3 class="text-lg font-bold text-slate-900">${titulo||'Autorização do Administrador'}</h3>
+          <p class="mt-1.5 text-sm text-slate-600 leading-relaxed">${descricao||'Esta operação é protegida. Digite a senha do Administrador para autorizar.'}</p>
+        </div>
+      </div>
+      <div class="mt-4">
+        <label class="block text-sm font-medium">Senha do Administrador
+          <input type="password" autoFocus autoComplete="current-password" class=${inp+' mt-1'} value=${pass} onChange=${e=>setPass(e.target.value)}/>
+        </label>
+        ${err&&html`<p role="alert" class="mt-2 text-xs text-red-700 bg-red-50 rounded-lg px-3 py-2">${err}</p>`}
+      </div>
+      <div class="mt-5 flex justify-end gap-2">
+        <button type="button" disabled=${busy} class=${sec} onClick=${onCancel}>Cancelar</button>
+        <button type="submit" disabled=${busy} class=${pri}>${busy?'Verificando…':'Autorizar operação'}</button>
+      </div>
+    </form>
+  </div>`;
+}
+
+/* ---------- Modal de Confirmação ---------- */
+function ModalConfirm({open,titulo,mensagem,confirmarTexto='Confirmar',cancelarTexto='Cancelar',variante='danger',busy=false,onConfirm,onCancel}){
+  if(!open)return null;
+  const corIcone=variante==='warning'?'bg-amber-100 text-amber-700':'bg-red-100 text-red-700';
+  const corBotao=variante==='warning'?amb:dan;
+  return html`<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 backdrop-blur-[1px]" role="dialog" aria-modal="true" onClick=${()=>!busy&&onCancel()}>
+    <div class="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl border border-slate-200" onClick=${e=>e.stopPropagation()}>
+      <div class="flex items-start gap-3">
+        <div class=${'flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-xl '+corIcone}>⚠️</div>
+        <div class="flex-1">
+          <h3 class="text-lg font-bold text-slate-900">${titulo}</h3>
+          <p class="mt-2 text-sm text-slate-600 leading-relaxed whitespace-pre-line">${mensagem}</p>
+        </div>
+      </div>
+      <div class="mt-6 flex flex-wrap justify-end gap-2">
+        <button type="button" disabled=${busy} class=${sec+' disabled:opacity-60'} onClick=${onCancel}>${cancelarTexto}</button>
+        <button type="button" disabled=${busy} class=${corBotao+' disabled:opacity-60'} onClick=${onConfirm}>${busy?'⏳ Processando…':confirmarTexto}</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+
+/* ---------- Tutorial Integrado + Acesso ao Tutorial_Controle_Frequencia.html ---------- */
+const TUTORIAL_HTML = "<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Manual Completo de Operação — Controle de Frequência & Módulo AQV</title>\n<style>\n  :root {\n    --primary: #312e81;\n    --primary-light: #4338ca;\n    --teal: #0f766e;\n    --teal-light: #115e59;\n    --bg: #f1f5f9;\n    --card: #ffffff;\n    --text: #1e293b;\n    --muted: #64748b;\n    --border: #e2e8f0;\n    --success: #059669;\n    --warning: #d97706;\n    --danger: #dc2626;\n    --info-bg: #eef2ff;\n    --teal-bg: #f0fdfa;\n  }\n  * { box-sizing: border-box; }\n  body {\n    margin: 0;\n    font-family: system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif;\n    background: var(--bg);\n    color: var(--text);\n    line-height: 1.6;\n  }\n  header {\n    background: linear-gradient(135deg, var(--primary) 0%, var(--primary-light) 55%, var(--teal) 100%);\n    color: #fff;\n    padding: 36px 20px;\n    text-align: center;\n    box-shadow: 0 4px 12px rgba(30, 27, 75, 0.18);\n  }\n  header .badge {\n    display: inline-block;\n    background: rgba(255, 255, 255, 0.16);\n    padding: 4px 14px;\n    border-radius: 999px;\n    font-size: 12px;\n    font-weight: 700;\n    letter-spacing: 0.5px;\n    text-transform: uppercase;\n    margin-bottom: 10px;\n  }\n  header h1 {\n    margin: 0 0 8px;\n    font-size: 27px;\n    font-weight: 800;\n  }\n  header p {\n    margin: 0 auto;\n    max-width: 740px;\n    color: #e0e7ff;\n    font-size: 15px;\n  }\n  .container {\n    max-width: 960px;\n    margin: 26px auto 60px;\n    padding: 0 18px;\n  }\n  .toc {\n    background: var(--card);\n    border: 1px solid var(--border);\n    border-radius: 14px;\n    padding: 20px 24px;\n    margin-bottom: 24px;\n    box-shadow: 0 1px 3px rgba(0,0,0,0.04);\n  }\n  .toc h2 {\n    margin: 0 0 12px;\n    font-size: 14px;\n    color: var(--primary);\n    text-transform: uppercase;\n    letter-spacing: 0.5px;\n  }\n  .toc-grid {\n    display: grid;\n    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));\n    gap: 10px;\n  }\n  .toc a {\n    display: block;\n    text-decoration: none;\n    color: var(--text);\n    background: #f8fafc;\n    border: 1px solid var(--border);\n    padding: 10px 14px;\n    border-radius: 10px;\n    font-size: 13.5px;\n    font-weight: 600;\n    transition: all 0.15s;\n  }\n  .toc a:hover {\n    border-color: var(--primary-light);\n    background: var(--info-bg);\n    color: var(--primary);\n  }\n  section.card {\n    background: var(--card);\n    border: 1px solid var(--border);\n    border-radius: 16px;\n    padding: 26px 28px;\n    margin-bottom: 24px;\n    box-shadow: 0 1px 4px rgba(0,0,0,0.04);\n  }\n  .sec-header {\n    display: flex;\n    align-items: center;\n    gap: 12px;\n    border-bottom: 2px solid #f1f5f9;\n    padding-bottom: 14px;\n    margin-bottom: 18px;\n  }\n  .sec-num {\n    width: 36px;\n    height: 36px;\n    border-radius: 10px;\n    background: var(--primary);\n    color: #fff;\n    font-weight: 800;\n    font-size: 16px;\n    display: flex;\n    align-items: center;\n    justify-content: center;\n    flex-shrink: 0;\n  }\n  .sec-num.teal { background: var(--teal); }\n  .sec-header h2 {\n    margin: 0;\n    font-size: 20px;\n    color: var(--primary);\n  }\n  .sec-header h2.teal { color: var(--teal-light); }\n  h3 {\n    font-size: 16px;\n    color: #0f172a;\n    margin: 20px 0 8px;\n  }\n  ol.steps, ul.bullets {\n    padding-left: 20px;\n    margin: 10px 0;\n  }\n  ol.steps li, ul.bullets li {\n    margin-bottom: 10px;\n    padding-left: 4px;\n  }\n  .ui-pill {\n    display: inline-block;\n    background: #e2e8f0;\n    color: #0f172a;\n    font-weight: 600;\n    font-size: 12.5px;\n    padding: 2px 8px;\n    border-radius: 6px;\n    border: 1px solid #cbd5e1;\n  }\n  .ui-pri { background: #312e81; color: #fff; border-color: #312e81; }\n  .ui-teal { background: #0f766e; color: #fff; border-color: #0f766e; }\n  .ui-ok { background: #059669; color: #fff; border-color: #059669; }\n  .ui-warn { background: #f59e0b; color: #fff; border-color: #f59e0b; }\n  .ui-del { background: #dc2626; color: #fff; border-color: #dc2626; }\n  .callout {\n    border-left: 4px solid var(--primary-light);\n    background: var(--info-bg);\n    padding: 13px 16px;\n    border-radius: 0 10px 10px 0;\n    margin: 16px 0;\n    font-size: 14px;\n  }\n  .callout.teal {\n    border-left-color: var(--teal);\n    background: var(--teal-bg);\n    color: #134e4a;\n  }\n  .callout.warn {\n    border-left-color: var(--warning);\n    background: #fffbeb;\n    color: #78350f;\n  }\n  .callout.danger {\n    border-left-color: var(--danger);\n    background: #fef2f2;\n    color: #7f1d1d;\n  }\n  table.legend {\n    width: 100%;\n    border-collapse: collapse;\n    margin: 14px 0;\n    font-size: 14px;\n  }\n  table.legend th, table.legend td {\n    border: 1px solid var(--border);\n    padding: 10px 12px;\n    text-align: left;\n  }\n  table.legend th {\n    background: #f8fafc;\n    color: var(--primary);\n    font-weight: 700;\n  }\n  .formula-box {\n    background: #0f172a;\n    color: #f8fafc;\n    padding: 12px 16px;\n    border-radius: 10px;\n    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;\n    font-size: 13.5px;\n    margin: 12px 0;\n  }\n  .print-bar {\n    display: flex;\n    justify-content: flex-end;\n    margin-bottom: 16px;\n  }\n  .btn-print {\n    background: var(--primary);\n    color: #fff;\n    border: none;\n    border-radius: 10px;\n    padding: 10px 18px;\n    font-size: 14px;\n    font-weight: 600;\n    cursor: pointer;\n  }\n  .btn-print:hover { background: var(--primary-light); }\n  footer {\n    text-align: center;\n    color: var(--muted);\n    font-size: 13px;\n    margin-top: 32px;\n  }\n  @media print {\n    body { background: #fff; }\n    .print-bar, .toc { display: none; }\n    section.card { box-shadow: none; break-inside: avoid; border: 1px solid #cbd5e1; }\n  }\n</style>\n</head>\n<body>\n\n<header>\n  <div class=\"badge\">Manual Completo do Sistema</div>\n  <h1>🎓 Controle de Frequência & Módulo AQV</h1>\n  <p>Guia atualizado de operação para Docentes, Analistas de Qualidade de Vida (AQV) e Administradores: autenticação segura, chamada diária, grade matricial AQV, encaminhamentos, fichas de EPIs, relatórios e auditoria.</p>\n</header>\n\n<div class=\"container\">\n  <div class=\"print-bar\">\n    <button class=\"btn-print\" onclick=\"window.print()\">🖨️ Imprimir / Salvar Manual em PDF</button>\n  </div>\n\n  <nav class=\"toc\">\n    <h2>Índice Geral de Operações</h2>\n    <div class=\"toc-grid\">\n      <a href=\"#login\">1. Perfis de Acesso & 1º Acesso Restrito</a>\n      <a href=\"#chamada\">2. Chamada Diária & Canal AQV</a>\n      <a href=\"#aqv\">3. Módulo AQV & Grade Diária</a>\n      <a href=\"#relatorios\">4. Consulta e Relatórios (PDF)</a>\n      <a href=\"#fichas\">5. Ficha Individual (EPIs) & Ocorrências</a>\n      <a href=\"#gestao\">6. Gestão Admin, Backup & Auditoria</a>\n    </div>\n  </nav>\n\n  <!-- SEÇÃO 1: LOGIN E PERFIS -->\n  <section class=\"card\" id=\"login\">\n    <div class=\"sec-header\">\n      <div class=\"sec-num\">1</div>\n      <h2>Perfis de Acesso, Login e Primeiro Acesso</h2>\n    </div>\n    <p>O sistema possui <strong>três perfis distintos de autenticação</strong> na tela inicial, protegidos com criptografia <strong>PBKDF2 + Salt</strong>, bloqueio progressivo contra tentativas incorretas e encerramento automático após <strong>15 minutos de inatividade</strong>:</p>\n\n    <table class=\"legend\">\n      <thead>\n        <tr>\n          <th>Perfil</th>\n          <th>Ambiente Liberado</th>\n          <th>Como Ingressar</th>\n        </tr>\n      </thead>\n      <tbody>\n        <tr>\n          <td><span class=\"ui-pill ui-pri\">Professor</span></td>\n          <td>Chamada diária, Grade de Frequência (AQV), Consulta/Relatórios, Ficha Individual e Ocorrências.</td>\n          <td>Selecione seu nome e informe sua senha pessoal (ou realize o 1º acesso se já pré-cadastrado).</td>\n        </tr>\n        <tr>\n          <td><span class=\"ui-pill ui-teal\">Analista AQV</span></td>\n          <td><strong>Módulo Independente AQV</strong>: Fila de Encaminhamentos, Grade Diária de Frequência, Histórico Protegido, Fichas/EPIs e Consulta.</td>\n          <td>Selecione seu nome na aba <em>Analista AQV</em> e informe sua senha (ou ative no 1º acesso AQV).</td>\n        </tr>\n        <tr>\n          <td><span class=\"ui-pill\">Administrador</span></td>\n          <td>Acesso total, incluindo <strong>Gestão e Importação</strong>, cadastro exclusivo de usuários, backups criptografados e log de auditoria.</td>\n          <td>Selecione a aba <em>Administrador</em> e informe a senha administrativa (padrão inicial: <code>123456</code>).</td>\n        </tr>\n      </tbody>\n    </table>\n\n    <h3>Como funciona o 1º Acesso (Cadastro Exclusivo pelo Administrador)</h3>\n    <ol class=\"steps\">\n      <li><strong>Pré-cadastro obrigatório:</strong> Por segurança institucional, <strong>somente o Administrador pode cadastrar novos usuários</strong> (Professores e Analistas AQV) na aba <em>Gestão e Importação</em>. Não é possível criar contas por autocadastro.</li>\n      <li>Após o Administrador cadastrar seu <strong>Nome Completo</strong> e <strong>NIF</strong>, acesse a tela de login e clique em <span class=\"ui-pill\">1º acesso (já cadastrado pelo Admin) — definir senha</span> (ou <span class=\"ui-pill\">1º acesso AQV</span>).</li>\n      <li>Informe exatamente o <strong>Nome Completo</strong> e o <strong>NIF</strong> cadastrados pelo Administrador.</li>\n      <li>Defina uma senha pessoal com no mínimo <strong>6 caracteres</strong>, confirme-a e clique em <span class=\"ui-pill ui-pri\">Criar senha e entrar</span>.</li>\n    </ol>\n\n    <div class=\"callout warn\">\n      <strong>Esqueceu sua senha?</strong> Solicite ao Administrador que acesse <em>⚙️ Gestão e Importação</em> e clique em <strong>Redefinir senha</strong> ao lado do seu nome. Isso liberará novamente o fluxo de 1º acesso para definição de nova senha.\n    </div>\n  </section>\n\n  <!-- SEÇÃO 2: CHAMADA DIÁRIA -->\n  <section class=\"card\" id=\"chamada\">\n    <div class=\"sec-header\">\n      <div class=\"sec-num\">2</div>\n      <h2>Lançamento e Exclusão da Frequência Diária</h2>\n    </div>\n    <p>Na aba <span class=\"ui-pill\">📋 Frequência</span>, o docente registra a presença por turma, data e turno:</p>\n\n    <ol class=\"steps\">\n      <li>Selecione a <strong>Turma</strong>, a <strong>Data</strong> e o <strong>Período</strong> (<span class=\"ui-pill\">☀️ Manhã</span> ou <span class=\"ui-pill\">🌇 Tarde</span>). Períodos já lançados exibem o indicador <strong>✓</strong>.</li>\n      <li>Use <span class=\"ui-pill ui-ok\">✓ Marcar Todos como Presente (P)</span> para agilizar o lançamento e ajuste individualmente os casos de <strong>Atraso (T)</strong> ou <strong>Falta (F)</strong>.</li>\n      <li>Adicione observações pontuais da aula no campo de texto ao lado de cada estudante, se necessário.</li>\n      <li><strong>Canal Integrado Docente ↔ AQV:</strong> Ao lado de cada aluno existe o botão <span class=\"ui-pill\">🩺 Obs. AQV</span>. Clique nele para abrir o formulário protegido de encaminhamento ao Analista de Qualidade de Vida (ex.: faltas consecutivas, questões de saúde, socioemocionais ou familiares). Quando o AQV responder, o botão piscará como <span class=\"ui-pill ui-warn\">🩺 Devolutiva AQV!</span> para confirmação de ciência.</li>\n      <li>Clique em <span class=\"ui-pill ui-pri\">💾 Salvar Chamada</span> na barra superior. Todas as chamadas recebem assinatura digital de integridade <strong>SHA-256</strong>.</li>\n    </ol>\n\n    <h3>Proteções de Autoria, Datas Futuras e Exclusão</h3>\n    <ul class=\"bullets\">\n      <li><strong>Trava de Autoria e Data Futura:</strong> Se uma chamada já foi salva por outro professor, ou se a data escolhida for posterior à data de hoje, o sistema bloqueia a edição/exclusão direta e exibe <span class=\"ui-pill ui-warn\">🔐 Salvar (Requer Admin)</span>, solicitando a senha do Administrador para autorizar.</li>\n      <li><strong>Exclusão do Período:</strong> Para apagar a chamada de um período específico, clique em <span class=\"ui-pill ui-del\">🗑️ Excluir frequência do período</span> e confirme na janela de diálogo. Apenas o turno selecionado naquela data será removido.</li>\n    </ul>\n  </section>\n\n  <!-- SEÇÃO 3: MÓDULO AQV & GRADE -->\n  <section class=\"card\" id=\"aqv\">\n    <div class=\"sec-header\">\n      <div class=\"sec-num teal\">3</div>\n      <h2 class=\"teal\">Módulo Independente AQV & Grade Diária de Frequência</h2>\n    </div>\n    <p>O sistema conta com uma visualização matricial completa para acompanhamento contínuo e gestão de casos psicossociais e pedagógicos, acessível pelo <strong>Analista AQV</strong> (login próprio), pelo <strong>Administrador</strong> (<span class=\"ui-pill\">🩺 Módulo AQV</span>) e pelos <strong>Docentes</strong> (<span class=\"ui-pill\">📅 Grade de Frequência (AQV)</span>):</p>\n\n    <h3>A) Fila de Encaminhamentos e Devolutivas (Analista AQV / Admin)</h3>\n    <ol class=\"steps\">\n      <li>Na sub-aba <span class=\"ui-pill ui-teal\">📥 Fila de Encaminhamentos</span>, visualize todos os alertas enviados pelos docentes ordenados por prioridade (<em>Urgente</em>, <em>Atenção</em>, <em>Normal</em>) e filtre por status (<em>Pendentes</em>, <em>Aberto</em>, <em>Em acompanhamento</em>, <em>Encaminhado</em>, <em>Concluído</em>).</li>\n      <li>Clique em um cartão para abrir o histórico protegido do aluno, atualizar o <strong>Status</strong> do atendimento e registrar uma <strong>Devolutiva Técnica</strong> ao docente.</li>\n      <li>Na sub-aba <span class=\"ui-pill\">🔒 Histórico Protegido AQV</span>, todos os atendimentos ficam preservados com número de protocolo (<code>#AQV-...</code>), trilha de auditoria e selo de integridade, sem possibilidade de exclusão ou adulteração.</li>\n    </ol>\n\n    <h3>B) Grade Diária de Frequência (Calendário Matricial)</h3>\n    <ol class=\"steps\">\n      <li>Selecione a <strong>Turma</strong> e o intervalo de datas (por padrão, o semestre vigente). Use o botão <span class=\"ui-pill\">Ir para Hoje</span> para centralizar a coluna da data atual.</li>\n      <li>Cada dia útil apresenta duas colunas (<strong>Manhã</strong> e <strong>Tarde</strong>). Clique diretamente em qualquer célula para alternar o status: <strong>·</strong> (vazio) → <span class=\"ui-pill ui-ok\">P</span> (Presente) → <span class=\"ui-pill ui-del\">F</span> (Falta) → <span class=\"ui-pill ui-warn\">A</span> (Atraso), com <strong>salvamento automático</strong>.</li>\n      <li>A coluna fixa à esquerda exibe em tempo real o <strong>percentual de frequência</strong> do aluno (em vermelho se abaixo de 75%) e atalhos rápidos para <strong>Ficha</strong> (EPIs/Uniformes/WhatsApp) e <strong>Obs.</strong> (Histórico AQV).</li>\n      <li>Utilize os botões superiores <span class=\"ui-pill ui-warn\">Relatório EPIs / Uniformes</span> e <span class=\"ui-pill ui-pri\">Relatório Obs. (PDF)</span> para gerar documentos consolidados da turma.</li>\n    </ol>\n\n    <div class=\"callout teal\">\n      <strong>Sincronização Instantânea entre Abas:</strong> Qualquer alteração feita na chamada diária ou na grade AQV atualiza automaticamente as demais telas e abas abertas do navegador em tempo real.\n    </div>\n  </section>\n\n  <!-- SEÇÃO 4: CONSULTA E RELATÓRIOS -->\n  <section class=\"card\" id=\"relatorios\">\n    <div class=\"sec-header\">\n      <div class=\"sec-num\">4</div>\n      <h2>Consulta Consolidada e Exportação de Relatórios</h2>\n    </div>\n    <p>Na aba <span class=\"ui-pill\">📊 Consulta e Relatórios</span>, combine filtros de <strong>Turma</strong>, <strong>Aluno</strong>, <strong>Busca por nome</strong>, <strong>Período</strong> (Manhã/Tarde/Ambos) e <strong>Intervalo de Datas</strong>:</p>\n    <div class=\"formula-box\">\n      Percentual de Frequência (%) = [ (Presenças + Atrasos) ÷ Total de Aulas ] × 100\n    </div>\n    <ul class=\"bullets\">\n      <li>Estudantes com frequência inferior a <strong>75%</strong> são destacados automaticamente em vermelho.</li>\n      <li>A coluna <strong>Faltas e Atrasos</strong> lista todas as datas e turnos específicos de cada ausência ou atraso.</li>\n      <li>Clique em <span class=\"ui-pill ui-pri\">⬇ Exportar PDF</span> para baixar o arquivo <code>relatorio-frequencia.pdf</code> em formato A4 paisagem com cabeçalho institucional.</li>\n    </ul>\n  </section>\n\n  <!-- SEÇÃO 5: FICHAS E OCORRÊNCIAS -->\n  <section class=\"card\" id=\"fichas\">\n    <div class=\"sec-header\">\n      <div class=\"sec-num\">5</div>\n      <h2>Ficha Individual (EPIs / Contatos) e Ocorrências</h2>\n    </div>\n    <ul class=\"bullets\">\n      <li><strong>🧾 Ficha Individual:</strong> Armazena dados do responsável, telefone/WhatsApp (com botão direto <span class=\"ui-pill ui-ok\">💬 Abrir WhatsApp</span>), e-mail Google Educacional, curso e controle completo de <strong>EPIs e Uniformes</strong> (nº calçado, CA do calçado, tamanho de camiseta, óculos de proteção e CA do óculos), com exportação em PDF.</li>\n      <li><strong>📝 Observações e Ocorrências:</strong> Permite registrar anotações pedagógicas ou disciplinares datadas. Cada ocorrência fica vinculada ao autor que a criou (apenas o próprio autor ou o Administrador pode editar/remover registros existentes).</li>\n    </ul>\n  </section>\n\n  <!-- SEÇÃO 6: GESTÃO ADMINISTRATIVA -->\n  <section class=\"card\" id=\"gestao\">\n    <div class=\"sec-header\">\n      <div class=\"sec-num\">6</div>\n      <h2>Gestão Administrativa, Importação, Backup e Auditoria</h2>\n    </div>\n    <p>Exclusiva do perfil <strong>Administrador</strong> na aba <span class=\"ui-pill\">⚙️ Gestão e Importação</span>:</p>\n    <ol class=\"steps\">\n      <li><strong>Cadastro Exclusivo de Usuários:</strong> Cadastre manualmente <strong>Professores</strong> e <strong>Analistas AQV</strong> (informando Nome e NIF), redefina senhas esquecidas ou remova cadastros.</li>\n      <li><strong>Importação em Lote (.xlsx, .xls, .csv):</strong> Importe planilhas de Professores, Turmas e Alunos (compatível com os modelos institucionais e planilhas de e-mail educacional).</li>\n      <li><strong>Backup Assinado e Criptografado (AES-256-GCM):</strong> Exporte backups regulares em JSON assinado ou protegido por senha com criptografia <strong>AES-256</strong>.</li>\n      <li><strong>Verificação de Integridade & Log de Auditoria:</strong> Verifique a assinatura criptográfica de todas as chamadas e a cadeia de hash (<em>Hash Chain</em>) do log de auditoria, onde ficam registradas todas as ações críticas realizadas no sistema.</li>\n    </ol>\n\n    <div class=\"callout danger\">\n      <strong>Armazenamento Local:</strong> Os dados são armazenados localmente no navegador (IndexedDB). Realize backups periódicos e nunca limpe os dados de navegação do computador sem antes exportar um arquivo JSON atualizado.\n    </div>\n  </section>\n\n  <footer>\n    Manual Completo de Operação — Sistema Controle de Frequência & Módulo AQV\n  </footer>\n</div>\n\n</body>\n</html>\n";
+
+function ModalTutorial({open,onClose}){
+  if(!open)return null;
+  const baixarTutorial=()=>{
+    baixar(new Blob([TUTORIAL_HTML],{type:'text/html;charset=utf-8'}),'Tutorial_Controle_Frequencia.html');
+  };
+  return html`<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-2 sm:p-4 backdrop-blur-[1px]" role="dialog" aria-modal="true" onClick=${onClose}>
+    <div class="w-full max-w-5xl h-[90vh] rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col overflow-hidden" onClick=${e=>e.stopPropagation()}>
+      <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-indigo-900 text-white shrink-0">
+        <div class="flex items-center gap-2 font-bold text-base"><span>📘</span><span>Tutorial — Controle de Frequência</span></div>
+        <div class="flex items-center gap-2">
+          <a href="Tutorial_Controle_Frequencia.html" target="_blank" rel="noopener" class="rounded-lg bg-indigo-700 hover:bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white">↗ Abrir arquivo externo</a>
+          <button type="button" onClick=${baixarTutorial} class="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white">⬇ Baixar HTML</button>
+          <button type="button" onClick=${onClose} class="rounded-lg bg-red-600 hover:bg-red-700 px-3 py-1.5 text-xs font-semibold text-white">✕ Fechar</button>
+        </div>
+      </div>
+      <iframe title="Tutorial Controle de Frequência" srcDoc=${TUTORIAL_HTML} class="w-full flex-1 border-0 bg-slate-100"></iframe>
+    </div>
+  </div>`;
+}
+
+
+/* ---------- Helpers de Calendário Útil e Observações AQV ---------- */
+const DIAS_SEM=['Dom','Seg','Ter','Qua','Qui','Sex','Sáb'];
+function getDiasUteisIntervalo(iniStr,fimStr){
+  const res=[];
+  const [yi,mi,di]=iniStr.split('-').map(Number);
+  const [yf,mf,df]=fimStr.split('-').map(Number);
+  const cur=new Date(yi,mi-1,di,12,0,0);
+  const end=new Date(yf,mf-1,df,12,0,0);
+  let guard=0;
+  while(cur<=end&&guard<400){
+    const dow=cur.getDay();
+    if(dow>=1&&dow<=5){
+      const iso=cur.toLocaleDateString('sv-SE');
+      res.push({iso,dm:dm(iso),sem:DIAS_SEM[dow]});
+    }
+    cur.setDate(cur.getDate()+1);
+    guard++;
+  }
+  return res;
+}
+function defaultPeriodoSemestre(){
+  const now=new Date();
+  const y=now.getFullYear();
+  if(now.getMonth()<6)return{ini:`${y}-01-01`,fim:`${y}-06-30`};
+  return{ini:`${y}-07-01`,fim:`${y}-12-31`};
+}
+const AQV_CATEGORIAS=['Frequência / Busca Ativa','Saúde / Bem-estar','Socioemocional','Familiar / Social','Pedagógico / Geral'];
+const AQV_STATUS=['Aberto','Em acompanhamento','Encaminhado','Concluído'];
+const AQV_STATUS_COR={
+  'Aberto':'bg-amber-100 text-amber-800 border-amber-300',
+  'Em acompanhamento':'bg-indigo-100 text-indigo-800 border-indigo-300',
+  'Encaminhado':'bg-purple-100 text-purple-800 border-purple-300',
+  'Concluído':'bg-emerald-100 text-emerald-800 border-emerald-300'
+};
+
+function ModalObsAQV({open,aluno,turmaNome,userName,isAdmin,isAQV=false,onClose,reload,toast}){
+  const [cat,setCat]=useState(AQV_CATEGORIAS[0]);
+  const [prioridade,setPrioridade]=useState('Normal');
+  const [status,setStatus]=useState('Aberto');
+  const [dataReg,setDataReg]=useState(hoje());
+  const [texto,setTexto]=useState('');
+  const [devolutivaTexto,setDevolutivaTexto]=useState({});
+  const [saving,setSaving]=useState(false);
+
+  useEffect(()=>{
+    if(open){
+      setCat(AQV_CATEGORIAS[0]);
+      setPrioridade('Normal');
+      setStatus('Aberto');
+      setDataReg(hoje());
+      setTexto('');
+      setDevolutivaTexto({});
+    }
+  },[open,aluno?.id]);
+
+  if(!open||!aluno)return null;
+  const lista=[...(aluno.obsAQV||[])].sort((a,b)=>(b.data||'').localeCompare(a.data||'')||(b.id||0)-(a.id||0));
+  const podeGerirCaso=isAQV||isAdmin;
+
+  async function salvarObs(e){
+    e.preventDefault();
+    if(!texto.trim())return toast('Descreva o encaminhamento ou observação para o AQV.','err');
+    setSaving(true);
+    try{
+      await withDbLock(`aluno_${aluno.id}`,async()=>{
+        const atual=(await DB.all('alunos')).find(x=>x.id===aluno.id)||aluno;
+        const prev=atual.obsAQV||[];
+        const novoItem={
+          id:Date.now(),
+          protocolo:'AQV-'+String(Date.now()).slice(-6),
+          data:dataReg||hoje(),
+          categoria:cat,
+          prioridade,
+          status:podeGerirCaso?status:'Aberto',
+          texto:texto.trim(),
+          autor:userName||'Docente',
+          perfil:isAQV?'Analista AQV':isAdmin?'Coordenação / Admin':'Docente',
+          criadoEm:new Date().toISOString(),
+          devolutivas:[],
+          historicoStatus:[{
+            status:podeGerirCaso?status:'Aberto',
+            ator:userName||'Docente',
+            perfil:isAQV?'Analista AQV':isAdmin?'Coordenação / Admin':'Docente',
+            ts:new Date().toISOString(),
+            nota:'Encaminhamento registrado no histórico protegido.'
+          }]
+        };
+        novoItem._hash=await sha(`aqv_case:${aluno.id}:${novoItem.id}:${novoItem.autor}:${novoItem.texto}`);
+        const upd={...atual,obsAQV:[...prev,novoItem]};
+        upd._sig=await signRecord('aluno',upd);
+        await DB.put('alunos',upd);
+      });
+      await logAudit(userName||'Docente','ENCAMINHAR_AQV',`Aluno: ${aluno.nome} | Cat.: ${cat} | Prioridade: ${prioridade}`);
+      await reload();
+      notifySync('base');
+      setTexto('');
+      toast('Encaminhamento enviado para a fila do AQV e registrado no histórico protegido.');
+    }catch(err){
+      console.error(err);
+      toast('Erro ao registrar encaminhamento AQV.','err');
+    }finally{
+      setSaving(false);
+    }
+  }
+
+  async function atualizarCasoAQV(obs,novoStatus,novaDevolutiva){
+    if(!podeGerirCaso)return toast('Apenas o Analista AQV ou Administrador pode emitir devolutiva ou alterar status.','err');
+    const txtDev=(novaDevolutiva||'').trim();
+    if(!txtDev&&novoStatus===obs.status)return;
+    setSaving(true);
+    try{
+      await withDbLock(`aluno_${aluno.id}`,async()=>{
+        const atual=(await DB.all('alunos')).find(x=>x.id===aluno.id)||aluno;
+        const nova=(atual.obsAQV||[]).map(x=>{
+          if(x.id!==obs.id)return x;
+          const devs=[...(x.devolutivas||[])];
+          if(txtDev){
+            devs.push({
+              id:Date.now(),
+              texto:txtDev,
+              autor:userName||'Analista AQV',
+              perfil:isAQV?'Analista AQV':'Administrador',
+              ts:new Date().toISOString(),
+              lidaPeloDocente:false
+            });
+          }
+          const hist=[...(x.historicoStatus||[])];
+          if(novoStatus&&novoStatus!==x.status){
+            hist.push({
+              status:novoStatus,
+              ator:userName||'Analista AQV',
+              perfil:isAQV?'Analista AQV':'Administrador',
+              ts:new Date().toISOString(),
+              nota:txtDev?'Status atualizado com devolutiva ao docente.':'Status atualizado na fila AQV.'
+            });
+          }
+          return {
+            ...x,
+            status:novoStatus||x.status,
+            devolutivas:devs,
+            historicoStatus:hist,
+            atualizadoEm:new Date().toISOString()
+          };
+        });
+        const upd={...atual,obsAQV:nova};
+        upd._sig=await signRecord('aluno',upd);
+        await DB.put('alunos',upd);
+      });
+      await logAudit(userName||'Analista AQV','DEVOLUTIVA_AQV',`Aluno: ${aluno.nome} | Caso #${obs.protocolo||obs.id} -> ${novoStatus}`);
+      await reload();
+      notifySync('base');
+      setDevolutivaTexto(d=>({...d,[obs.id]:''}));
+      toast(txtDev?'Devolutiva registrada e disponibilizada ao docente.':'Status atualizado na fila AQV.');
+    }finally{
+      setSaving(false);
+    }
+  }
+
+  async function marcarDevolutivaLida(obs){
+    await withDbLock(`aluno_${aluno.id}`,async()=>{
+      const atual=(await DB.all('alunos')).find(x=>x.id===aluno.id)||aluno;
+      const nova=(atual.obsAQV||[]).map(x=>{
+        if(x.id!==obs.id)return x;
+        return {
+          ...x,
+          devolutivas:(x.devolutivas||[]).map(d=>({...d,lidaPeloDocente:true,lidaPor:userName||'Docente',lidaEm:d.lidaEm||new Date().toISOString()}))
+        };
+      });
+      const upd={...atual,obsAQV:nova};
+      upd._sig=await signRecord('aluno',upd);
+      await DB.put('alunos',upd);
+    });
+    await logAudit(userName||'Docente','CIENCIA_DEVOLUTIVA_AQV',`Aluno: ${aluno.nome} | Caso #${obs.protocolo||obs.id}`);
+    await reload();
+    notifySync('base');
+    toast('Ciência da devolutiva do AQV registrada.');
+  }
+
+  return html`<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-3 sm:p-4 backdrop-blur-[1px]" role="dialog" aria-modal="true" onClick=${onClose}>
+    <div class="w-full max-w-3xl max-h-[90vh] rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col overflow-hidden" onClick=${e=>e.stopPropagation()}>
+      <div class="flex items-center justify-between gap-3 px-5 py-4 bg-teal-800 text-white shrink-0">
+        <div>
+          <div class="text-xs uppercase tracking-wider text-teal-200 font-semibold">🩺 Canal Integrado Docente ↔ AQV (Histórico Protegido)</div>
+          <h3 class="text-lg font-bold">${aluno.nome}</h3>
+          <div class="text-xs text-teal-100">${turmaNome||'Turma não informada'}${aluno.matricula?' · Mat. '+aluno.matricula:''}</div>
+        </div>
+        <button type="button" onClick=${onClose} class="rounded-lg bg-teal-950/60 hover:bg-teal-950 px-3 py-1.5 text-xs font-semibold text-white">✕ Fechar</button>
+      </div>
+      <div class="p-5 overflow-y-auto space-y-4">
+        <form onSubmit=${salvarObs} class="rounded-xl border border-teal-200 bg-teal-50/50 p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-sm text-teal-950">➕ Novo Encaminhamento / Observação para a Fila AQV</div>
+            <span class="text-[11px] font-semibold text-teal-800 bg-teal-100 px-2.5 py-0.5 rounded-full">🔒 Registro auditado e imutável</span>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="block text-xs font-semibold text-slate-700">Categoria AQV
+              <select class=${inp+' mt-1 !py-2 !text-sm'} value=${cat} onChange=${e=>setCat(e.target.value)}>
+                ${AQV_CATEGORIAS.map(c=>html`<option key=${c} value=${c}>${c}</option>`)}
+              </select>
+            </label>
+            <label class="block text-xs font-semibold text-slate-700">Prioridade
+              <select class=${inp+' mt-1 !py-2 !text-sm'} value=${prioridade} onChange=${e=>setPrioridade(e.target.value)}>
+                <option value="Normal">Normal</option>
+                <option value="Atenção">Atenção (Faltas / Alerta)</option>
+                <option value="Urgente">Urgente</option>
+              </select>
+            </label>
+            <label class="block text-xs font-semibold text-slate-700">Data do Registro
+              <input type="date" class=${inp+' mt-1 !py-2 !text-sm'} value=${dataReg} onChange=${e=>setDataReg(e.target.value)}/>
+            </label>
+          </div>
+          <label class="block text-xs font-semibold text-slate-700">Relato do Docente / Encaminhamento ao Analista de Qualidade de Vida
+            <textarea rows="3" class=${inp+' mt-1 !text-sm'} placeholder="Descreva o motivo do encaminhamento (faltas consecutivas, questões de saúde, socioemocionais, familiares ou pedagógicas)…" value=${texto} onChange=${e=>setTexto(e.target.value)}></textarea>
+          </label>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-[11px] text-slate-500">Após enviado, o relato entra automaticamente na fila de atendimento do AQV.</span>
+            <button type="submit" disabled=${saving} class="rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold text-xs px-4 py-2.5 transition">
+              ${saving?'Enviando…':'📨 Enviar para Fila AQV'}
+            </button>
+          </div>
+        </form>
+
+        <div>
+          <h4 class="font-bold text-sm text-slate-800 mb-2">Histórico Protegido de Encaminhamentos e Devolutivas (${lista.length})</h4>
+          ${!lista.length&&html`<p class="text-sm text-slate-500 bg-slate-50 rounded-xl p-4 text-center border border-slate-200">Nenhum encaminhamento registrado para este aluno ainda.</p>`}
+          <ul class="space-y-3">
+            ${lista.map(o=>{
+              const devs=o.devolutivas||[];
+              const temNaoLida=!podeGerirCaso&&devs.some(d=>!d.lidaPeloDocente);
+              return html`<li key=${o.id} class="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-mono text-[11px] font-bold bg-slate-100 text-slate-700 px-2 py-0.5 rounded">#${o.protocolo||String(o.id).slice(-6)}</span>
+                    <span class="font-bold text-slate-800">${o.data?dmy(o.data):''}</span>
+                    <span class="rounded-md bg-teal-100 text-teal-900 font-semibold px-2 py-0.5">${o.categoria||'Geral'}</span>
+                    ${o.prioridade&&o.prioridade!=='Normal'&&html`<span class=${'rounded-md px-2 py-0.5 font-bold '+(o.prioridade==='Urgente'?'bg-red-100 text-red-800':'bg-amber-100 text-amber-800')}>${o.prioridade}</span>`}
+                    <span class="text-slate-500">por <b>${o.autor||'Docente'}</b> (${o.perfil||'Docente'})</span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    ${podeGerirCaso?html`
+                      <select aria-label="Status AQV" value=${o.status||'Aberto'} onChange=${e=>atualizarCasoAQV(o,e.target.value,'')}
+                        class=${'rounded-full border px-2.5 py-0.5 text-[11px] font-bold cursor-pointer '+(AQV_STATUS_COR[o.status||'Aberto']||'bg-slate-100')}>
+                        ${AQV_STATUS.map(s=>html`<option key=${s} value=${s}>${s}</option>`)}
+                      </select>
+                    `:html`
+                      <span class=${'rounded-full border px-2.5 py-0.5 text-[11px] font-bold '+(AQV_STATUS_COR[o.status||'Aberto']||'bg-slate-100')}>${o.status||'Aberto'}</span>
+                    `}
+                  </div>
+                </div>
+
+                <div class="rounded-lg bg-slate-50 border border-slate-200/80 p-3 text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">
+                  ${o.texto}
+                </div>
+
+                
+                ${devs.length>0&&html`<div class="space-y-2 pl-3 border-l-2 border-teal-500">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-bold text-teal-900">↩️ Devolutiva do AQV ao Docente (${devs.length})</span>
+                    ${temNaoLida&&html`<button type="button" onClick=${()=>marcarDevolutivaLida(o)}
+                      class="rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold px-2.5 py-1">✓ Confirmar ciência</button>`}
+                  </div>
+                  ${devs.map(d=>html`<div key=${d.id} class="rounded-lg bg-teal-50/80 border border-teal-200 p-2.5 text-xs">
+                    <div class="flex flex-wrap justify-between gap-1 text-teal-900 font-semibold mb-1">
+                      <span>🩺 ${d.autor||'Analista AQV'} (${d.perfil||'Analista AQV'})</span>
+                      <span class="text-teal-700 font-normal">${d.ts?new Date(d.ts).toLocaleString('pt-BR'):''}${d.lidaPeloDocente?` · ✓ Lida por ${d.lidaPor||'Docente'}`:' · Nova'}</span>
+                    </div>
+                    <p class="text-slate-800 text-sm whitespace-pre-wrap">${d.texto}</p>
+                  </div>`)}
+                </div>`}
+
+                
+                ${podeGerirCaso&&html`<div class="pt-1 flex flex-col sm:flex-row gap-2">
+                  <input type="text" class=${inp+' !py-1.5 !text-xs flex-1'} placeholder="Escrever devolutiva técnica / orientação ao docente…"
+                    value=${devolutivaTexto[o.id]||''} onChange=${e=>setDevolutivaTexto(x=>({...x,[o.id]:e.target.value}))}/>
+                  <button type="button" disabled=${saving} onClick=${()=>atualizarCasoAQV(o,o.status==='Aberto'?'Em acompanhamento':o.status,devolutivaTexto[o.id])}
+                    class="rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold text-xs px-3 py-1.5 shrink-0">
+                    ↩️ Registrar Devolutiva
+                  </button>
+                </div>`}
+
+                <div class="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-slate-100">
+                  <span>🔒 Histórico protegido contra alteração/exclusão</span>
+                  ${o._hash&&html`<span class="font-mono">Integridade: ${o._hash.slice(0,12)}…</span>`}
+                </div>
+              </li>`;
+            })}
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function ModalFichaRapidaAQV({open,aluno,turmaNome,onClose,reload,toast,userName}){
+  const [f,setF]=useState({});
+  const [saving,setSaving]=useState(false);
+  useEffect(()=>{if(open&&aluno)setF(aluno.ficha||{})},[open,aluno]);
+  if(!open||!aluno)return null;
+  const set=(k,v)=>setF(x=>({...x,[k]:v}));
+  async function salvar(){
+    setSaving(true);
+    try{
+      await withDbLock(`aluno_${aluno.id}`,async()=>{
+        const atual=(await DB.all('alunos')).find(x=>x.id===aluno.id)||aluno;
+        const upd={...atual,ficha:f,_updatedBy:userName||'AQV',_updatedAt:new Date().toISOString()};
+        upd._sig=await signRecord('aluno',upd);
+        await DB.put('alunos',upd);
+      });
+      await logAudit(userName||'AQV','EDITAR_FICHA_AQV',`Aluno: ${aluno.nome}`);
+      await reload();
+      notifySync('base');
+      toast('Ficha e EPIs salvos com sucesso.');
+      onClose();
+    }finally{setSaving(false)}
+  }
+  const wa=String(f.telefone||'').replace(/\D/g,'');
+  return html`<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-3 backdrop-blur-[1px]" role="dialog" aria-modal="true" onClick=${onClose}>
+    <div class="w-full max-w-2xl rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden" onClick=${e=>e.stopPropagation()}>
+      <div class="flex items-center justify-between px-5 py-3.5 bg-indigo-900 text-white">
+        <div>
+          <h3 class="font-bold text-base">🧾 Ficha Individual & EPIs — ${aluno.nome}</h3>
+          <div class="text-xs text-indigo-200">${turmaNome}${aluno.matricula?' · Mat. '+aluno.matricula:''}</div>
+        </div>
+        <button type="button" onClick=${onClose} class="rounded-lg bg-indigo-950/60 hover:bg-indigo-950 px-3 py-1.5 text-xs font-semibold">✕ Fechar</button>
+      </div>
+      <div class="p-5 space-y-4 max-h-[80vh] overflow-y-auto">
+        ${(aluno.email||aluno.curso)&&html`<div class="rounded-xl bg-indigo-50 border border-indigo-100 p-3 text-xs text-slate-700 space-y-1">
+          ${aluno.email&&html`<div><b>E-mail Educacional:</b> ${aluno.email}</div>`}
+          ${aluno.curso&&html`<div><b>Curso:</b> ${aluno.curso}${aluno.tipoCurso?' ('+aluno.tipoCurso+')':''}</div>`}
+        </div>`}
+        <div class="grid gap-3 sm:grid-cols-2">
+          ${FICHA_CAMPOS.map(([k,l,t])=>html`<label key=${k} class="block text-xs font-semibold text-slate-700">${l}
+            ${t==='camiseta'?html`<select class=${inp+' mt-1 !py-2 !text-sm'} value=${f[k]||''} onChange=${e=>set(k,e.target.value)}><option value="">Selecione…</option>${['PP','P','M','G','GG','XG','XXG'].map(x=>html`<option key=${x}>${x}</option>`)}</select>`
+            :t==='oculos'?html`<select class=${inp+' mt-1 !py-2 !text-sm'} value=${f[k]||''} onChange=${e=>set(k,e.target.value)}><option value="">Selecione…</option><option>Sim</option><option>Não</option></select>`
+            :html`<input type=${t} class=${inp+' mt-1 !py-2 !text-sm'} value=${f[k]||''} onChange=${e=>set(k,e.target.value)}/>`}</label>`)}
+        </div>
+        <div class="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
+          ${wa.length>=10&&html`<a class=${btn+'bg-emerald-600 text-white hover:bg-emerald-700 !py-2 !text-xs'} target="_blank" rel="noopener" href=${'https://wa.me/'+(wa.length<=11?'55'+wa:wa)}>💬 WhatsApp Responsável</a>`}
+          <button type="button" disabled=${saving} class=${pri+' !py-2 !text-xs'} onClick=${salvar}>${saving?'Salvando…':'💾 Salvar Ficha'}</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---------- Tela 1: Chamada ---------- */
+const ST={P:['Presente','bg-emerald-600 text-white border-emerald-600','text-emerald-700 border-emerald-300 hover:bg-emerald-50'],
+          T:['Atraso','bg-amber-500 text-white border-amber-500','text-amber-700 border-amber-300 hover:bg-amber-50'],
+          F:['Falta','bg-red-600 text-white border-red-600','text-red-700 border-red-300 hover:bg-red-50']};
+function Chamada({D,reload,toast,fixoProf,isAdmin,userName,syncTick}){
+  const [prof,setProf]=useState(fixoProf?String(fixoProf):''),[turma,setTurma]=useState(''),[data,setData]=useState(hoje()),[per,setPer]=useState('Manhã'),[rows,setRows]=useState({}),[sessaoRegs,setSessaoRegs]=useState([]),[saving,setSaving]=useState(false),[confirmDel,setConfirmDel]=useState(false),[deleting,setDeleting]=useState(false),[adminAuthAction,setAdminAuthAction]=useState(null);
+  const [obsAqvAlunoId,setObsAqvAlunoId]=useState(null);
+  const turmas=useMemo(()=>[...D.turmas].sort((a,b)=>a.nome.localeCompare(b.nome)),[D.turmas]);
+  const turmaNome=useMemo(()=>D.turmas.find(t=>t.id==turma)?.nome||'',[D.turmas,turma]);
+  const alunos=useMemo(()=>D.alunos.filter(a=>a.turmaId==turma).sort((a,b)=>a.nome.localeCompare(b.nome)),[D.alunos,turma]);
+
+  const fetchSessao=useCallback(async()=>{
+    if(!turma||!data){setSessaoRegs([]);setRows({});return}
+    const lista=await DB.getChamadasTurmaData(turma,data);
+    setSessaoRegs(lista);
+    const r={};
+    lista.filter(c=>(c.periodo||'Manhã')===per).forEach(c=>{r[c.alunoId]={status:c.status,obs:c.obs||''}});
+    setRows(r);
+  },[turma,data,per]);
+
+  useEffect(()=>{fetchSessao()},[fetchSessao,syncTick]);
+
+  const regsPeriodo=useMemo(()=>sessaoRegs.filter(c=>(c.periodo||'Manhã')===per),[sessaoRegs,per]);
+  const feito=p=>sessaoRegs.some(c=>(c.periodo||'Manhã')===p);
+  const set=(id,p)=>setRows(r=>({...r,[id]:{...r[id],...p}}));
+  const saved=feito(per);
+  const donoSessaoId=regsPeriodo[0]?.profId||null;
+  const donoSessaoNome=useMemo(()=>D.professores.find(p=>p.id===donoSessaoId)?.nome||'outro docente',[D.professores,donoSessaoId]);
+  const outroProfDono=!isAdmin&&saved&&donoSessaoId&&String(donoSessaoId)!==String(fixoProf||prof);
+  const dataFutura=!isAdmin&&data&&data>hoje();
+  const bloqueadoParaProf=outroProfDono||dataFutura;
+  const marcarTodos=()=>{const r={...rows};alunos.forEach(a=>r[a.id]={...r[a.id],status:'P'});setRows(r)};
+
+  async function executarSalvar(){
+    if(!prof)return toast('Selecione o professor.','err');
+    if(!turma)return toast('Selecione a turma.','err');
+    const lista=alunos.filter(a=>rows[a.id]?.status);
+    if(!lista.length)return toast('Marque ao menos um aluno.','err');
+    setSaving(true);
+    try{
+      await withDbLock(`chamada_${turma}_${data}_${per}`,async()=>{
+        const puts=[],dels=[];
+        for(const a of lista){
+          if(per==='Manhã')dels.push(`${turma}|${data}|${a.id}`);
+          const reg={
+            key:`${turma}|${data}|${per}|${a.id}`,
+            turmaId:+turma,
+            data,
+            periodo:per,
+            alunoId:a.id,
+            profId:donoSessaoId&&isAdmin?donoSessaoId:+prof,
+            status:rows[a.id].status,
+            obs:rows[a.id].obs||'',
+            _updatedBy:userName||'Sistema',
+            _updatedAt:new Date().toISOString()
+          };
+          reg._sig=await signRecord('chamada',reg);
+          puts.push(reg);
+        }
+        await DB.batchChamadas(puts,dels);
+      });
+      await logAudit(userName,saved?'EDITAR_CHAMADA':'INCLUIR_CHAMADA',`Turma: ${turmaNome} | Data: ${dmy(data)} | Período: ${per} (${lista.length} aluno(s))`);
+      await fetchSessao();
+      notifySync('chamadas',{turmaId:+turma,data,periodo:per});
+      toast(`Chamada da ${per} ${saved?'atualizada':'salva'}: ${lista.length} aluno(s).`);
+    }catch(e){
+      console.error(e);
+      toast('Erro ao salvar a chamada.','err');
+    }finally{
+      setSaving(false);
+    }
+  }
+
+  function salvar(){
+    if(bloqueadoParaProf){
+      setAdminAuthAction({
+        titulo:'Autorização Necessária para Salvar',
+        descricao:outroProfDono
+          ?`Esta chamada foi registrada por ${donoSessaoNome}. Digite a senha do Administrador para autorizar a alteração.`
+          :`A data selecionada (${dmy(data)}) é posterior à data atual (${dmy(hoje())}). Digite a senha do Administrador para autorizar o lançamento futuro.`,
+        run:()=>executarSalvar()
+      });
+      return;
+    }
+    executarSalvar();
+  }
+
+  async function excluirFrequenciaPeriodo(){
+    if(!turma||!data)return;
+    setDeleting(true);
+    try{
+      let qtd=0;
+      await withDbLock(`chamada_${turma}_${data}_${per}`,async()=>{
+        const lista=await DB.getChamadasTurmaData(turma,data);
+        const doPeriodo=lista.filter(c=>(c.periodo||'Manhã')===per);
+        const dels=doPeriodo.map(c=>c.key);
+        if(per==='Manhã'){
+          for(const a of alunos)dels.push(`${turma}|${data}|${a.id}`);
+        }
+        qtd=doPeriodo.length;
+        if(dels.length)await DB.batchChamadas([],dels);
+      });
+      await logAudit(userName,'EXCLUIR_CHAMADA',`Turma: ${turmaNome} | Data: ${dmy(data)} | Período: ${per} (${qtd} registro(s) excluído(s))`);
+      await fetchSessao();
+      notifySync('chamadas',{turmaId:+turma,data,periodo:per});
+      setConfirmDel(false);
+      toast(qtd?`Frequência do período (${per}) de ${dmy(data)} excluída (${qtd} registro(s)).`:'Nenhum registro salvo para excluir.');
+    }catch(e){
+      console.error(e);
+      toast('Erro ao excluir a frequência do período.','err');
+    }finally{
+      setDeleting(false);
+    }
+  }
+
+  const cont=s=>alunos.filter(a=>rows[a.id]?.status===s).length;
+  return html`<div class="space-y-4">
+    <div class=${card+' grid gap-3 sm:grid-cols-2 lg:grid-cols-4'}>
+      <label class="block text-sm font-medium">Professor<select class=${inp} disabled=${!!fixoProf} value=${prof} onChange=${e=>{setProf(e.target.value);setTurma('')}}><option value="">Selecione…</option>${D.professores.map(p=>html`<option key=${p.id} value=${p.id}>${p.nome}</option>`)}</select></label>
+      <label class="block text-sm font-medium">Turma<select class=${inp} value=${turma} onChange=${e=>setTurma(e.target.value)}><option value="">Selecione…</option>${turmas.map(t=>html`<option key=${t.id} value=${t.id}>${t.nome}</option>`)}</select></label>
+      <label class="block text-sm font-medium">Data<input type="date" class=${inp} value=${data} onChange=${e=>setData(e.target.value)}/></label>
+      <div class="text-sm font-medium">Período<div class="grid grid-cols-2 gap-2 mt-1" role="radiogroup">${[['Manhã','☀️'],['Tarde','🌇']].map(([p,ic])=>html`<button key=${p} role="radio" aria-checked=${per===p} onClick=${()=>setPer(p)} class=${'rounded-lg border-2 px-2 py-2 text-base font-semibold '+(per===p?'bg-indigo-700 border-indigo-700 text-white':'bg-white border-slate-300 text-slate-700 hover:bg-slate-50')}>${ic} ${p}${turma&&feito(p)?' ✓':''}</button>`)}</div></div>
+    </div>
+    ${turma&&html`<div class=${card}>
+      ${bloqueadoParaProf&&html`<div class="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 flex items-center gap-2">
+        <span class="text-base">🔒</span>
+        <span>${outroProfDono
+          ?html`Registro protegido: esta chamada pertence a <b>${donoSessaoNome}</b>. Alterações ou exclusões exigem autorização do Administrador.`
+          :html`Registro protegido: lançamentos em datas futuras posteriores a hoje (<b>${dmy(hoje())}</b>) exigem autorização do Administrador.`}</span>
+      </div>`}
+      <div class="flex flex-wrap items-center gap-2 mb-4 pb-3 border-b border-slate-100">
+        <button disabled=${saving} class=${pri+' text-base disabled:opacity-60'} onClick=${salvar}>${saving?'⏳ Salvando…':bloqueadoParaProf?'🔐 Salvar (Requer Admin)':'💾 Salvar Chamada'}</button>
+        <button type="button" class=${btn+'bg-emerald-600 text-white hover:bg-emerald-700'} onClick=${marcarTodos}>✓ Marcar Todos como Presente (P)</button>
+        ${saved&&html`<button type="button" disabled=${deleting} class=${dan+' disabled:opacity-60'} onClick=${()=>{
+          if(bloqueadoParaProf){
+            setAdminAuthAction({
+              titulo:'Autorização Necessária para Excluir',
+              descricao:outroProfDono
+                ?`Esta chamada foi lançada por ${donoSessaoNome}. Informe a senha do Administrador para prosseguir com a exclusão.`
+                :`A data (${dmy(data)}) é posterior à data atual. Informe a senha do Administrador para prosseguir com a exclusão.`,
+              run:()=>setConfirmDel(true)
+            });
+          }else{
+            setConfirmDel(true);
+          }
+        }}>${bloqueadoParaProf?'🔐 Excluir frequência do período':'🗑️ Excluir frequência do período'}</button>`}
+        ${saved&&html`<span class="text-xs font-semibold bg-indigo-100 text-indigo-800 rounded-full px-3 py-1">Chamada da ${per} já registrada — editando</span>`}
+        <span class="ml-auto text-sm text-slate-600">P: <b>${cont('P')}</b> · T: <b>${cont('T')}</b> · F: <b>${cont('F')}</b> · de ${alunos.length}</span>
+      </div>
+      ${!alunos.length&&html`<p class="text-slate-500">Nenhum aluno matriculado nesta turma.</p>`}
+      <ul class="divide-y divide-slate-100">${alunos.map((a,i)=>html`<li key=${a.id} class="py-3 flex flex-col lg:flex-row lg:items-center gap-2 lg:gap-4">
+        <div class="lg:w-1/3 font-medium"><span class="text-slate-400 mr-2 text-sm">${i+1}.</span>${a.nome}<span class="block lg:inline lg:ml-2 text-xs text-slate-400">${a.matricula||a.email||''}</span></div>
+        <div class="flex gap-2" role="radiogroup">${Object.keys(ST).map(k=>html`<button key=${k} role="radio" aria-checked=${rows[a.id]?.status===k} title=${ST[k][0]}
+          onClick=${()=>set(a.id,{status:k})} class=${'w-14 h-11 rounded-lg border-2 font-bold text-lg transition '+(rows[a.id]?.status===k?ST[k][1]:'bg-white '+ST[k][2])}>${k}</button>`)}</div>
+        <div class="flex items-center gap-2 lg:flex-1">
+          <input class=${inp+' flex-1'} placeholder="Observação da aula (opcional)" value=${rows[a.id]?.obs||''} onChange=${e=>set(a.id,{obs:e.target.value})}/>
+          <button type="button" onClick=${()=>setObsAqvAlunoId(a.id)} title="Encaminhar ao AQV ou ver devolutivas no histórico protegido"
+            class=${'shrink-0 rounded-lg border px-2.5 py-2.5 text-xs font-bold transition flex items-center gap-1 '+(
+              (a.obsAQV||[]).some(o=>(o.devolutivas||[]).some(d=>!d.lidaPeloDocente))
+                ?'bg-amber-100 border-amber-500 text-amber-950 hover:bg-amber-200 animate-pulse'
+                :(a.obsAQV||[]).length
+                  ?'bg-teal-50 border-teal-400 text-teal-800 hover:bg-teal-100'
+                  :'bg-white border-slate-300 text-slate-700 hover:bg-teal-50 hover:border-teal-300 hover:text-teal-800'
+            )}>
+            <span>🩺</span><span>${(a.obsAQV||[]).some(o=>(o.devolutivas||[]).some(d=>!d.lidaPeloDocente))?'Devolutiva AQV!':`Obs. AQV${(a.obsAQV||[]).length?` (${a.obsAQV.length})`:''}`}</span>
+          </button>
+        </div>
+      </li>`)}</ul>
+    </div>`}
+    <${ModalConfirm}
+      open=${confirmDel}
+      titulo="Excluir Frequência Diária do Período"
+      mensagem=${`Deseja realmente excluir toda a frequência do período "${per}" da turma "${turmaNome}" na data ${data?dmy(data):''}?
+
+Serão removidos ${regsPeriodo.length} registro(s) salvo(s) neste período.`}
+      confirmarTexto="Sim, excluir frequência"
+      cancelarTexto="Cancelar"
+      variante="danger"
+      busy=${deleting}
+      onConfirm=${excluirFrequenciaPeriodo}
+      onCancel=${()=>setConfirmDel(false)}
+    />
+    <${ModalAdminAuth}
+      open=${!!adminAuthAction}
+      titulo=${adminAuthAction?.titulo}
+      descricao=${adminAuthAction?.descricao}
+      onSuccess=${()=>{const fn=adminAuthAction?.run;setAdminAuthAction(null);fn&&fn()}}
+      onCancel=${()=>setAdminAuthAction(null)}
+    />
+    <${ModalObsAQV}
+      open=${!!obsAqvAlunoId}
+      aluno=${D.alunos.find(x=>x.id===obsAqvAlunoId)}
+      turmaNome=${turmaNome}
+      userName=${userName}
+      isAdmin=${isAdmin}
+      onClose=${()=>setObsAqvAlunoId(null)}
+      reload=${reload}
+      toast=${toast}
+    />
+  </div>`;
+}
+
+/* ---------- Tela 2: Consulta ---------- */
+function Consulta({D,toast,syncTick,userName}){
+  const [turma,setTurma]=useState(''),[aluno,setAluno]=useState(''),[ini,setIni]=useState(''),[fim,setFim]=useState(''),[busca,setBusca]=useState(''),[per,setPer]=useState('');
+  const [chamadas,setChamadas]=useState([]),[loading,setLoading]=useState(true);
+  const buscaDeb=useDebounced(busca,250);
+
+  useEffect(()=>{
+    let ativo=true;
+    setLoading(true);
+    DB.all('chamadas').then(all=>{if(ativo){setChamadas(all);setLoading(false)}});
+    return()=>{ativo=false};
+  },[syncTick]);
+
+  const turmaMap=useMemo(()=>new Map(D.turmas.map(t=>[t.id,t.nome])),[D.turmas]);
+  const tn=id=>turmaMap.get(id)||'—';
+  const turmasOrd=useMemo(()=>[...D.turmas].sort((a,b)=>a.nome.localeCompare(b.nome)),[D.turmas]);
+  const opts=useMemo(()=>D.alunos.filter(a=>!turma||a.turmaId==turma).sort((a,b)=>a.nome.localeCompare(b.nome)),[D.alunos,turma]);
+
+  const chamadasPorAluno=useMemo(()=>{
+    const map=new Map();
+    for(const c of chamadas){
+      if(ini&&c.data<ini)continue;
+      if(fim&&c.data>fim)continue;
+      if(per&&(c.periodo||'Manhã')!==per)continue;
+      let arr=map.get(c.alunoId);
+      if(!arr){arr=[];map.set(c.alunoId,arr)}
+      arr.push(c);
+    }
+    return map;
+  },[chamadas,ini,fim,per]);
+
+  const res=useMemo(()=>{
+    const qNorm=buscaDeb?norm(buscaDeb):'';
+    return opts
+      .filter(a=>(!aluno||a.id==aluno)&&(!qNorm||norm(a.nome).includes(qNorm)))
+      .map(a=>{
+        const cs=(chamadasPorAluno.get(a.id)||[]).slice().sort((x,y)=>x.data.localeCompare(y.data));
+        let P=0;const T=[],F=[];
+        for(const c of cs){
+          if(c.status==='P')P++;
+          else if(c.status==='T')T.push(c);
+          else if(c.status==='F')F.push(c);
+        }
+        return {
+          a,total:cs.length,P,T:T.length,F:F.length,
+          dT:T.map(c=>dm(c.data)+' ('+(c.periodo||'Manhã')+')'),
+          dF:F.map(c=>dm(c.data)+' ('+(c.periodo||'Manhã')+')'),
+          pct:cs.length?(P+T.length)/cs.length*100:null
+        };
+      })
+      .filter(r=>r.total||aluno);
+  },[opts,aluno,buscaDeb,chamadasPorAluno]);
+
+  const exportar=()=>{
+    if(!res.length)return toast('Nada para exportar.','err');
+    baixarPdf('Relatório de Frequência','Turma: '+(turma?tn(+turma):'Todas')+(ini||fim?'  |  Período: '+(ini?dmy(ini):'início')+' a '+(fim?dmy(fim):'hoje'):'')+(per?'  |  '+per:''),['Aluno','Turma','Aulas','P','T','F','Freq. %','Faltas','Atrasos'],
+      res.map(r=>[r.a.nome,tn(r.a.turmaId),r.total,r.P,r.T,r.F,r.pct==null?'-':r.pct.toFixed(1)+'%',r.dF.join(', ')||'-',r.dT.join(', ')||'-']),'relatorio-frequencia.pdf');
+    logAudit(userName,'EXPORTAR_PDF_FREQUENCIA',`Turma: ${turma?tn(+turma):'Todas'} (${res.length} registro(s))`);
+    toast('Relatório exportado.');
+  };
+  return html`<div class="space-y-4">
+    <div class=${card+' grid gap-3 sm:grid-cols-2 lg:grid-cols-6'}>
+      <label class="block text-sm font-medium">Turma<select class=${inp} value=${turma} onChange=${e=>{setTurma(e.target.value);setAluno('')}}><option value="">Todas as turmas</option>${turmasOrd.map(t=>html`<option key=${t.id} value=${t.id}>${t.nome}</option>`)}</select></label>
+      <label class="block text-sm font-medium">Aluno<select class=${inp} value=${aluno} onChange=${e=>setAluno(e.target.value)}><option value="">Todos</option>${opts.map(a=>html`<option key=${a.id} value=${a.id}>${a.nome}</option>`)}</select></label>
+      <label class="block text-sm font-medium">Buscar nome<input class=${inp} placeholder="Digite…" value=${busca} onChange=${e=>setBusca(e.target.value)}/></label>
+      <label class="block text-sm font-medium">Período<select class=${inp} value=${per} onChange=${e=>setPer(e.target.value)}><option value="">Ambos</option><option value="Manhã">Manhã</option><option value="Tarde">Tarde</option></select></label>
+      <label class="block text-sm font-medium">Data inicial<input type="date" class=${inp} value=${ini} onChange=${e=>setIni(e.target.value)}/></label>
+      <label class="block text-sm font-medium">Data final<input type="date" class=${inp} value=${fim} onChange=${e=>setFim(e.target.value)}/></label>
+    </div>
+    <div class=${card}>
+      <div class="flex items-center justify-between mb-3 gap-2"><h2 class="font-bold text-lg">Resumo por aluno ${!loading&&html`<span class="text-xs font-normal text-slate-400">(${chamadas.length.toLocaleString('pt-BR')} registros)</span>`}</h2><button class=${pri} onClick=${exportar}>⬇ Exportar PDF</button></div>
+      <p class="text-xs text-slate-500 mb-3">Frequência = (Presenças + Atrasos) ÷ Total de aulas. Abaixo de 75% em vermelho.</p>
+      ${loading?html`<p class="text-center text-slate-500 py-6">Carregando registros de frequência…</p>`:html`
+      <div class="overflow-x-auto"><table class="w-full text-sm min-w-[760px]">
+        <thead><tr class="text-left text-slate-600 border-b-2 border-slate-200"><th class="py-2 pr-2">Aluno / Turma</th><th class="px-2 text-center">Aulas</th><th class="px-2 text-center">P</th><th class="px-2 text-center">T</th><th class="px-2 text-center">F</th><th class="px-2 text-center">Freq.</th><th class="px-2">Faltas e Atrasos</th></tr></thead>
+        <tbody>${res.map(r=>html`<tr key=${r.a.id} class="border-b border-slate-100 align-top">
+          <td class="py-2 pr-2"><div class="font-medium">${r.a.nome}</div><div class="text-xs text-slate-500">${tn(r.a.turmaId)}</div></td>
+          <td class="px-2 text-center">${r.total}</td><td class="px-2 text-center text-emerald-700 font-semibold">${r.P}</td>
+          <td class="px-2 text-center text-amber-600 font-semibold">${r.T}</td><td class="px-2 text-center text-red-600 font-semibold">${r.F}</td>
+          <td class=${'px-2 text-center font-bold '+(r.pct!=null&&r.pct<75?'text-red-600 bg-red-50 rounded':'')}>${r.pct==null?'—':r.pct.toFixed(1)+'%'}</td>
+          <td class="px-2 text-xs leading-relaxed"><span class="text-red-600 font-semibold">Faltas:</span> ${r.dF.join(', ')||'—'} <span class="text-slate-300">|</span> <span class="text-amber-600 font-semibold">Atrasos:</span> ${r.dT.join(', ')||'—'}</td></tr>`)}</tbody>
+      </table></div>
+      ${!res.length&&html`<p class="text-center text-slate-500 py-6">Nenhum registro encontrado para os filtros.</p>`}`}
+    </div>
+  </div>`;
+}
+
+/* ---------- Tela 3: Gestão ---------- */
+const IMPORTS=[
+  ['professores','Professores','NIF, Nome, GMAIL Educacional SENAI (e opcional: Senha)','👤'],
+  ['turmas','Turmas','Turma (e opcional: Curso, Tipo de Curso)','🏫'],
+  ['alunos','Alunos','Turma, Nome (ou Aluno), E-mail Google Educacional, Curso, Matricula','🎓']
+];
+function Gestao({D,reload,toast,isAdmin=false}){
+  const [np,setNp]=useState(''),[nn,setNn]=useState(''),[ne,setNe]=useState(''),[ns,setNs]=useState(''),[nt,setNt]=useState(''),[na,setNa]=useState(''),[nm,setNm]=useState(''),[nat,setNat]=useState(''),[over,setOver]=useState(false);
+  const [modalTipo,setModalTipo]=useState(null),[modalBusy,setModalBusy]=useState(false);
+  const [admAtual,setAdmAtual]=useState(''),[admNova,setAdmNova]=useState(''),[admConf,setAdmConf]=useState('');
+  const [logs,setLogs]=useState([]),[integridade,setIntegridade]=useState(null),[pendingDestructive,setPendingDestructive]=useState(null);
+  const [aqvNome,setAqvNome]=useState(''),[aqvNif,setAqvNif]=useState(''),[aqvEmail,setAqvEmail]=useState(''),[aqvSenha,setAqvSenha]=useState('');
+
+  const carregarLogs=useCallback(async()=>{
+    const all=await DB.all('auditoria');
+    setLogs(all.sort((a,b)=>(b.ts||'').localeCompare(a.ts||'')).slice(0,40));
+  },[]);
+  useEffect(()=>{carregarLogs()},[carregarLogs,D]);
+
+  async function alterarSenhaAdmin(e){
+    e.preventDefault();
+    if(!admAtual||!admNova)return toast('Preencha a senha atual e a nova senha.','err');
+    if(admNova.length<6)return toast('A nova senha do Administrador deve ter ao menos 6 caracteres.','err');
+    if(admNova!==admConf)return toast('A confirmação da nova senha não confere.','err');
+    if(!await verifyAdminPass(admAtual))return toast('Senha atual do Administrador incorreta.','err');
+    await DB.put('meta',{k:'admin_hash',v:await hashPasswordPBKDF2(admNova)});
+    await logAudit('Administrador','ALTERAR_SENHA_ADMIN','Senha mestra atualizada com PBKDF2 + Salt');
+    setAdmAtual('');setAdmNova('');setAdmConf('');
+    carregarLogs();
+    toast('Senha do Administrador alterada com sucesso.');
+  }
+
+  async function verificarIntegridade(){
+    const ch=await DB.all('chamadas');
+    let assinados=0,adulterados=0,semAssinatura=0;
+    for(const c of ch){
+      if(!c._sig){semAssinatura++;continue}
+      const esperado=await signRecord('chamada',c);
+      if(esperado===c._sig)assinados++;
+      else adulterados++;
+    }
+    const chain=await verifyAuditChain();
+    setIntegridade({total:ch.length,assinados,adulterados,semAssinatura,chain,ts:new Date().toLocaleTimeString('pt-BR')});
+    await logAudit('Administrador','VERIFICAR_INTEGRIDADE',`Chamadas: ${assinados}/${ch.length} íntegras | Divergentes: ${adulterados} | Quebras log: ${chain.broken}`);
+    carregarLogs();
+  }
+
+  const add=async(store,v,clr)=>{await DB.put(store,v);clr('');await reload();notifySync('base');toast('Cadastrado com sucesso.')};
+  const rmChamadasIndex=async(indexName,key)=>{
+    const regs=await P(DB.st('chamadas').index(indexName).getAll(IDBKeyRange.only(key)));
+    if(regs.length)await DB.batchChamadas([],regs.map(c=>c.key));
+  };
+  const addProf=async()=>{
+    if(!isAdmin)return toast('Acesso negado: somente o Administrador pode cadastrar usuários.','err');
+    if(!np.trim()||!nn.trim())return toast('Informe nome e NIF.','err');
+    if(D.professores.some(p=>p.nif&&norm(p.nif)===norm(nn)))return toast('Já existe professor com este NIF.','err');
+    const reg={nome:np.trim(),nif:nn.trim(),email:ne.trim(),senhaHash:ns?await hashPasswordPBKDF2(ns):''};
+    reg._sig=await signRecord('professor',reg);
+    await DB.put('professores',reg);
+    await logAudit('Administrador','CADASTRAR_PROFESSOR',`Docente: ${reg.nome} (NIF ${reg.nif})`);
+    setNp('');setNn('');setNe('');setNs('');await reload();carregarLogs();notifySync('base');toast('Professor cadastrado.');
+  };
+  const resetSenha=async p=>{if(!confirm('Redefinir a senha de '+p.nome+'? Ele criará uma nova no 1º acesso.'))return;await DB.put('professores',{...p,senhaHash:''});await reload();notifySync('base');toast('Senha redefinida.')};
+  const delProf=async p=>{if(!confirm('Remover '+p.nome+'?'))return;await DB.del('professores',p.id);
+    for(const t of D.turmas.filter(t=>(t.profIds||[]).includes(p.id)))await DB.put('turmas',{...t,profIds:t.profIds.filter(x=>x!==p.id)});await reload();notifySync('base');toast('Professor removido.')};
+  const delTurma=async t=>{if(!confirm(`Remover a turma "${t.nome}", seus alunos e chamadas?`))return;
+    const allChamadas=await DB.all('chamadas');
+    const dels=allChamadas.filter(c=>c.turmaId===t.id).map(c=>c.key);
+    if(dels.length)await DB.batchChamadas([],dels);
+    for(const a of D.alunos.filter(a=>a.turmaId===t.id))await DB.del('alunos',a.id);
+    await DB.del('turmas',t.id);await reload();notifySync('all');toast('Turma removida.')};
+  const delAluno=async a=>{if(!confirm('Remover '+a.nome+' e suas chamadas?'))return;
+    await rmChamadasIndex('by_aluno',a.id);await DB.del('alunos',a.id);await reload();notifySync('all');toast('Aluno removido.')};
+
+  /* Limpa toda a base de alunos e turmas */
+  async function confirmarLimparAlunosTurmas(){
+    setModalBusy(true);
+    try{
+      await withDbLock('limpar_alunos_turmas',async()=>{
+        await DB.clear('alunos');
+        await DB.clear('turmas');
+      });
+      await reload();
+      notifySync('base');
+      setModalTipo(null);
+      await logAudit('Administrador','ZERAR_ALUNOS_TURMAS','Base de alunos e turmas limpa');carregarLogs();toast('Base de dados de alunos e turmas zerada com sucesso.');
+    }catch(e){
+      console.error(e);
+      toast('Erro ao zerar alunos e turmas.','err');
+    }finally{
+      setModalBusy(false);
+    }
+  }
+
+  /* Limpa frequências órfãs (de alunos que não existem mais na base) */
+  async function confirmarLimparFreqExcluidos(){
+    setModalBusy(true);
+    try{
+      let removidos=0;
+      await withDbLock('limpar_freq_excluidos',async()=>{
+        const alunosAtuais=await DB.all('alunos');
+        const idsValidos=new Set(alunosAtuais.map(a=>a.id));
+        const todasChamadas=await DB.all('chamadas');
+        const keysOrfas=todasChamadas.filter(c=>!idsValidos.has(c.alunoId)).map(c=>c.key);
+        removidos=keysOrfas.length;
+        if(removidos>0)await DB.batchChamadas([],keysOrfas);
+      });
+      notifySync('chamadas');
+      setModalTipo(null);
+      if(removidos>0){
+        await logAudit('Administrador','LIMPAR_FREQ_ORFA',`${removidos} registro(s) órfãos removidos`);carregarLogs();toast(`${removidos.toLocaleString('pt-BR')} registro(s) de frequência de alunos excluídos foram removidos.`);
+      }else{
+        toast('Nenhuma frequência de aluno excluído foi encontrada na base.');
+      }
+    }catch(e){
+      console.error(e);
+      toast('Erro ao limpar frequências de alunos excluídos.','err');
+    }finally{
+      setModalBusy(false);
+    }
+  }
+
+  async function importar(file,tipo){
+    if(!isAdmin)return toast('Acesso negado: somente o Administrador pode importar cadastros.','err');
+    try{
+      const wb=XLSX.read(await file.arrayBuffer());
+      const rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{defval:''});
+      const get=(r,k)=>{const key=Object.keys(r).find(x=>norm(x)===k);return key?String(r[key]).trim():''};
+      const getAny=(r,keys)=>{for(const k of keys){const v=get(r,k);if(v)return v}return ''};
+      const profs=new Map(D.professores.map(p=>[norm(p.nome),p])),turmas=new Map(D.turmas.map(t=>[norm(t.nome),t]));
+      const alunosMap=new Map(D.alunos.map(a=>[a.turmaId+'|'+(a.matricula?norm(a.matricula):norm(a.nome)),a]));
+      const hs=rows[0]?Object.keys(rows[0]).map(norm):[];
+
+      if(tipo==='professores'&&!['nome','nif'].every(c=>hs.includes(c))){
+        return toast('Planilha fora do modelo. Colunas esperadas: Nome, NIF.','err');
+      }
+      if(tipo==='turmas'&&!hs.includes('turma')){
+        return toast('Planilha fora do modelo. Coluna esperada: Turma.','err');
+      }
+      if(tipo==='alunos'&&(!hs.includes('turma')||(!hs.includes('aluno')&&!hs.includes('nome')))){
+        return toast('Planilha fora do modelo. Colunas esperadas: Turma e Nome (ou Aluno).','err');
+      }
+
+      let cp=0,ct=0,ca=0,cu=0;
+      const novosAlunos=[],atualizarAlunos=[];
+      for(const r of rows){
+        const tN=tipo==='professores'?'':get(r,'turma');
+        const pN=tipo==='professores'?get(r,'nome'):'';
+        const aN=tipo==='alunos'?getAny(r,['aluno','nome']):'';
+        const mat=getAny(r,['matricula','ra']);
+        const email=getAny(r,['gmail educacional senai','e-mail google educacional','email google educacional','e-mail educacional','e-mail','email']);
+        const curso=get(r,'curso');
+        const tipoCurso=get(r,'tipo de curso');
+
+        let p=null,t=null;
+        if(pN){
+          const nf=get(r,'nif'),sn=get(r,'senha');
+          p=[...profs.values()].find(x=>nf&&x.nif&&norm(x.nif)===norm(nf))||profs.get(norm(pN));
+          if(!p){p={nome:pN,nif:nf,email:email||'',senhaHash:sn?await sha(sn):''};p.id=await DB.put('professores',p);profs.set(norm(pN),p);cp++}
+          else if((!p.nif&&nf)||(!p.email&&email)||(!p.senhaHash&&sn)){p={...p,nif:p.nif||nf,email:p.email||email||'',senhaHash:p.senhaHash||(sn?await sha(sn):'')};await DB.put('professores',p);profs.set(norm(p.nome),p);cu++}
+        }
+        if(tN){
+          t=turmas.get(norm(tN));
+          if(!t){
+            t={nome:tN,curso:curso||'',tipoCurso:tipoCurso||'',profIds:[]};
+            t.id=await DB.put('turmas',t);
+            turmas.set(norm(tN),t);
+            ct++;
+          }else{
+            let mudouT=false;
+            if(curso&&!t.curso){t.curso=curso;mudouT=true}
+            if(tipoCurso&&!t.tipoCurso){t.tipoCurso=tipoCurso;mudouT=true}
+            if(p&&!t.profIds.includes(p.id)){t.profIds.push(p.id);mudouT=true}
+            if(mudouT)await DB.put('turmas',t);
+          }
+        }
+        if(aN&&t){
+          const k=t.id+'|'+(mat?norm(mat):norm(aN));
+          const existente=alunosMap.get(k);
+          if(!existente){
+            const novo={
+              nome:aN,
+              matricula:mat,
+              email:email||'',
+              curso:curso||'',
+              tipoCurso:tipoCurso||'',
+              turmaId:t.id
+            };
+            novosAlunos.push(novo);
+            alunosMap.set(k,novo);
+            ca++;
+          }else if((email&&!existente.email)||(curso&&!existente.curso)||(tipoCurso&&!existente.tipoCurso)){
+            const upd={
+              ...existente,
+              email:existente.email||email||'',
+              curso:existente.curso||curso||'',
+              tipoCurso:existente.tipoCurso||tipoCurso||''
+            };
+            atualizarAlunos.push(upd);
+            alunosMap.set(k,upd);
+            cu++;
+          }
+        }
+      }
+      if(novosAlunos.length)await DB.batchPut('alunos',novosAlunos);
+      if(atualizarAlunos.length)await DB.batchPut('alunos',atualizarAlunos);
+      await reload();notifySync('base');
+      const partes=[ct&&ct+' turma(s)',cp&&cp+' professor(es)',ca&&ca+' aluno(s)',cu&&cu+' atualizado(s)'].filter(Boolean);
+      toast(`Importação concluída: ${partes.join(', ')||'nenhum registro novo'}.`);
+    }catch(e){console.error(e);toast('Não foi possível ler a planilha.','err')}
+  }
+  const MODELOS={
+    professores:[['NIF','Nome','GMAIL Educacional SENAI','Senha'],['10001','Carlos Almeida','carlos.almeida@docente.senai.br','senha123'],['10002','Mariana Souza','mariana.souza@docente.senai.br','']],
+    turmas:[['Turma','Curso','Tipo de Curso'],['1º Ano A - Ensino Médio','Ensino Médio','Regular'],['2º Ano B - Técnico','Técnico em Desenvolvimento de Sistemas','Curso Técnico']],
+    alunos:[['Turma','Nome','E-mail Google Educacional','Curso','Tipo de Curso','Matricula'],['1º Ano A - Ensino Médio','Ana Beatriz Lima','ana.lima@aluno.senai.br','Técnico em Desenvolvimento de Sistemas','Curso Técnico','2026001']]
+  };
+  const modelo=tipo=>baixarXlsx(MODELOS[tipo],'modelo-'+tipo+'.xlsx');
+  const backup=async(criptografar=false)=>{
+    const dados=await loadAllBackup();
+    const selo=await sha('backup-v1:'+JSON.stringify({professores:dados.professores,turmas:dados.turmas,alunos:dados.alunos,chamadas:dados.chamadas,auditoria:dados.auditoria||[]}));
+    const payload=JSON.stringify({...dados,_backupSig:selo,_exportedAt:new Date().toISOString()});
+    if(criptografar){
+      const senhaBkp=prompt('Defina uma senha para criptografar este backup (AES-256):');
+      if(!senhaBkp||senhaBkp.length<6)return toast('A senha do backup criptografado deve ter ao menos 6 caracteres.','err');
+      const enc=await encryptBackupPayload(payload,senhaBkp);
+      baixar(new Blob([enc],{type:'application/json'}),`backup-diario-seguro-${hoje()}.json`);
+      await logAudit('Administrador','EXPORTAR_BACKUP_CRIPTO','Backup JSON criptografado (AES-256-GCM) exportado');
+      carregarLogs();
+      return toast('Backup criptografado exportado.');
+    }
+    baixar(new Blob([payload],{type:'application/json'}),`backup-diario-${hoje()}.json`);
+    await logAudit('Administrador','EXPORTAR_BACKUP','Backup JSON assinado exportado');
+    carregarLogs();
+    toast('Backup assinado exportado.');
+  };
+  async function restaurar(file){
+    try{
+      let raw=JSON.parse(await file.text());
+      if(raw.encrypted){
+        const senhaBkp=prompt('Este backup está criptografado. Digite a senha do arquivo:');
+        if(!senhaBkp)return;
+        try{raw=JSON.parse(await decryptBackupPayload(raw,senhaBkp))}
+        catch(err){return toast('Senha incorreta ou arquivo criptografado corrompido.','err')}
+      }
+      const o=raw;
+      if(!o.alunos||!o.turmas||!o.professores||!o.chamadas)throw 0;
+      if(o._backupSig){
+        const calc=await sha('backup-v1:'+JSON.stringify({professores:o.professores,turmas:o.turmas,alunos:o.alunos,chamadas:o.chamadas,auditoria:o.auditoria||[]}));
+        if(calc!==o._backupSig){
+          return toast('Falha de integridade: o arquivo de backup foi alterado externamente!','err');
+        }
+      }
+      setPendingDestructive({
+        titulo:'Autenticação Obrigatória — Restaurar Backup',
+        descricao:`Confirme a senha do Administrador para substituir a base atual por este backup (${o.alunos.length} aluno(s), ${o.chamadas.length} chamada(s)).`,
+        run:async()=>{
+          for(const s of['professores','turmas','alunos','chamadas']){
+            await DB.clear(s);
+            await DB.batchPut(s,o[s]);
+          }
+          if(Array.isArray(o.auditoria)&&o.auditoria.length){
+            await DB.clear('auditoria');
+            await DB.batchPut('auditoria',o.auditoria);
+          }
+          await logAudit('Administrador','RESTAURAR_BACKUP',`Backup restaurado (${o.alunos.length} alunos, ${o.chamadas.length} chamadas)`);
+          await reload();carregarLogs();notifySync('all');toast('Backup restaurado com sucesso.');
+        }
+      });
+    }catch(e){toast('Arquivo de backup inválido.','err')}
+  }
+  const ptn=id=>D.turmas.find(t=>t.id===id)?.nome||'';
+  const List=({items,label,onDel,extra})=>html`<ul class="mt-3 max-h-44 overflow-y-auto divide-y divide-slate-100 text-sm">${items.map(i=>html`<li key=${i.id} class="py-1.5 flex justify-between gap-2"><span>${label(i)}</span><span class="flex gap-3 shrink-0">${extra&&extra(i)}<button class="text-red-600 font-semibold" aria-label="Remover" onClick=${()=>onDel(i)}>Remover</button></span></li>`)}</ul>`;
+  return html`<div class="space-y-4">
+    <div class=${card}>
+      <h2 class="font-bold text-lg mb-1">Importar planilhas</h2>
+      <p class="text-sm text-slate-600 mb-4">Compatível diretamente com as planilhas <b>Email Gmail.xls</b> (alunos) e <b>DOCENTES - E-mail GMAIL educacional.xlsx</b> (professores), ou com os modelos abaixo.</p>
+      <div class="grid gap-4 lg:grid-cols-3">${IMPORTS.map(([tipo,tit,cols,ic])=>html`<div key=${tipo} class="rounded-xl border border-slate-200 p-3 flex flex-col gap-2">
+        <h3 class="font-semibold">${ic} ${tit}</h3>
+        <label onDragOver=${e=>{e.preventDefault();setOver(tipo)}} onDragLeave=${()=>setOver('')} onDrop=${e=>{e.preventDefault();setOver('');e.dataTransfer.files[0]&&importar(e.dataTransfer.files[0],tipo)}}
+          class=${'block cursor-pointer text-center rounded-xl border-2 border-dashed p-5 '+(over===tipo?'border-indigo-600 bg-indigo-50':'border-slate-300 bg-slate-50')}>
+          <div class="font-semibold text-sm">Arraste ou toque para escolher</div>
+          <div class="text-xs text-slate-500">.xlsx, .xls ou .csv — colunas: ${cols}</div>
+          <input type="file" class="hidden" accept=".xlsx,.xls,.csv" onChange=${e=>{e.target.files[0]&&importar(e.target.files[0],tipo);e.target.value=''}}/>
+        </label>
+        <button class=${sec} onClick=${()=>modelo(tipo)}>⬇ Baixar modelo (.xlsx)</button></div>`)}</div>
+    </div>
+    <div class="grid gap-4 lg:grid-cols-3">
+      <div class=${card}><h3 class="font-bold mb-2">Professores (${D.professores.length})</h3>
+        <div class="space-y-2"><input class=${inp} placeholder="Nome" value=${np} onChange=${e=>setNp(e.target.value)}/><input class=${inp} placeholder="NIF" value=${nn} onChange=${e=>setNn(e.target.value)}/><input type="email" class=${inp} placeholder="E-mail Educacional (opcional)" value=${ne} onChange=${e=>setNe(e.target.value)}/><input type="password" autoComplete="new-password" class=${inp} placeholder="Senha (opcional — ou o professor cria no 1º acesso)" value=${ns} onChange=${e=>setNs(e.target.value)}/><button class=${pri+' w-full'} onClick=${addProf}>+ Cadastrar professor</button></div>
+        <${List} items=${[...D.professores].sort((a,b)=>a.nome.localeCompare(b.nome))} label=${p=>html`${p.nome}<span class="block text-xs text-slate-400">NIF ${p.nif||'—'} · ${p.senhaHash?'senha definida':'sem senha'}</span>${p.email&&html`<span class="block text-xs text-indigo-600/80">${p.email}</span>`}`} extra=${p=>p.senhaHash&&html`<button key="r" class="text-indigo-700 font-semibold" onClick=${()=>resetSenha(p)}>Redefinir senha</button>`} onDel=${delProf}/></div>
+      <div class=${card}><h3 class="font-bold mb-2">Turmas (${D.turmas.length})</h3>
+        <div class="flex gap-2"><input class=${inp} placeholder="Nome da turma" value=${nt} onChange=${e=>setNt(e.target.value)}/><button class=${pri} onClick=${()=>nt.trim()&&add('turmas',{nome:nt.trim(),profIds:[]},setNt)}>+</button></div>
+        <${List} items=${[...D.turmas].sort((a,b)=>a.nome.localeCompare(b.nome))} label=${t=>html`${t.nome}${t.curso&&html`<span class="block text-xs text-slate-400">${t.curso}</span>`}`} onDel=${delTurma}/></div>
+      <div class=${card}><h3 class="font-bold mb-2">Alunos (${D.alunos.length})</h3>
+        <div class="space-y-2"><input class=${inp} placeholder="Nome do aluno" value=${na} onChange=${e=>setNa(e.target.value)}/>
+          <input class=${inp} placeholder="Matrícula (opcional)" value=${nm} onChange=${e=>setNm(e.target.value)}/>
+          <div class="flex gap-2"><select class=${inp} value=${nat} onChange=${e=>setNat(e.target.value)}><option value="">Turma…</option>${[...D.turmas].sort((a,b)=>a.nome.localeCompare(b.nome)).map(t=>html`<option key=${t.id} value=${t.id}>${t.nome}</option>`)}</select>
+          <button class=${pri} onClick=${()=>{if(!na.trim()||!nat)return toast('Informe nome e turma.','err');add('alunos',{nome:na.trim(),matricula:nm.trim(),turmaId:+nat},()=>{setNa('');setNm('')})}}>+</button></div></div>
+        <${List} items=${[...D.alunos].sort((a,b)=>a.nome.localeCompare(b.nome))} label=${a=>html`${a.nome} <span class="text-xs text-slate-400">${ptn(a.turmaId)}</span>${a.email&&html`<span class="block text-xs text-indigo-600/80">${a.email}</span>`}`} onDel=${delAluno}/></div>
+    </div>
+    <div class=${card}><h2 class="font-bold text-lg mb-2">Backup e manutenção do banco de dados</h2>
+      <div class="flex flex-wrap gap-2">
+        <button class=${pri} onClick=${()=>backup(false)}>⬇ Exportar backup (JSON)</button>
+        <button class=${btn+'bg-slate-800 text-white hover:bg-slate-900'} onClick=${()=>backup(true)}>🔐 Backup Criptografado (AES-256)</button>
+        <label class=${sec+' cursor-pointer'}>⬆ Restaurar backup<input type="file" accept=".json" class="hidden" onChange=${e=>{e.target.files[0]&&restaurar(e.target.files[0]);e.target.value=''}}/></label>
+        <button type="button" class=${dan} onClick=${()=>setPendingDestructive({
+          titulo:'Autenticação Obrigatória — Zerar Base',
+          descricao:'Para proteger os cadastros institucionais, confirme a senha do Administrador antes de zerar alunos e turmas.',
+          run:()=>setModalTipo('alunosTurmas')
+        })}>🗑️ Limpar base de alunos e turmas</button>
+        <button type="button" class=${amb} onClick=${()=>setPendingDestructive({
+          titulo:'Autenticação Obrigatória — Limpar Órfãos',
+          descricao:'Confirme a senha do Administrador para limpar registros de frequência de alunos excluídos.',
+          run:()=>setModalTipo('freqExcluidos')
+        })}>🧹 Limpar frequência dos alunos excluídos</button>
+      </div>
+      <p class="text-xs text-slate-500 mt-2">Os dados ficam salvos apenas neste navegador. Faça backups periódicos antes de limpar registros.</p>
+    </div>
+
+    <div class=${card}>
+      <h2 class="font-bold text-lg mb-1">🩺 Analistas de Qualidade de Vida (AQV) — Acesso Independente (${(D.aqvs||[]).length})</h2>
+      <p class="text-xs text-slate-500 mb-3">Cadastre os analistas AQV que terão login próprio no módulo independente de Acompanhamento AQV, fila de encaminhamentos e devolutivas.</p>
+      <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+        <input class=${inp} placeholder="Nome do Analista AQV" value=${aqvNome} onChange=${e=>setAqvNome(e.target.value)}/>
+        <input class=${inp} placeholder="NIF / Registro" value=${aqvNif} onChange=${e=>setAqvNif(e.target.value)}/>
+        <input type="email" class=${inp} placeholder="E-mail institucional (opcional)" value=${aqvEmail} onChange=${e=>setAqvEmail(e.target.value)}/>
+        <input type="password" autoComplete="new-password" class=${inp} placeholder="Senha inicial (ou 1º acesso)" value=${aqvSenha} onChange=${e=>setAqvSenha(e.target.value)}/>
+        <button type="button" class="rounded-lg bg-teal-700 hover:bg-teal-800 text-white font-semibold text-sm px-4 py-2.5 transition" onClick=${async()=>{
+          if(!isAdmin)return toast('Acesso negado: somente o Administrador pode cadastrar usuários.','err');
+          if(!aqvNome.trim()||!aqvNif.trim())return toast('Informe nome e NIF do Analista AQV.','err');
+          if((D.aqvs||[]).some(x=>x.nif&&norm(x.nif)===norm(aqvNif)))return toast('Já existe Analista AQV com este NIF.','err');
+          const reg={nome:aqvNome.trim(),nif:aqvNif.trim(),email:aqvEmail.trim(),senhaHash:aqvSenha?await hashPasswordPBKDF2(aqvSenha):''};
+          reg._sig=await signRecord('aqv',reg);
+          await DB.put('aqvs',reg);
+          await logAudit('Administrador','CADASTRAR_AQV',`Analista AQV: ${reg.nome} (NIF ${reg.nif})`);
+          setAqvNome('');setAqvNif('');setAqvEmail('');setAqvSenha('');
+          await reload();carregarLogs();notifySync('base');toast('Analista AQV cadastrado.');
+        }}>+ Cadastrar AQV</button>
+      </div>
+      <ul class="mt-3 max-h-40 overflow-y-auto divide-y divide-slate-100 text-sm">
+        ${!(D.aqvs||[]).length&&html`<li class="py-2 text-xs text-slate-400">Nenhum analista AQV cadastrado. Somente o Administrador pode cadastrar novos usuários no sistema.</li>`}
+        ${[...(D.aqvs||[])].sort((a,b)=>a.nome.localeCompare(b.nome)).map(a=>html`<li key=${a.id} class="py-2 flex justify-between gap-2">
+          <span><b>${a.nome}</b> <span class="text-xs text-slate-400">· NIF ${a.nif||'—'} · ${a.senhaHash?'senha definida':'sem senha'}</span>${a.email&&html`<span class="block text-xs text-teal-700">${a.email}</span>`}</span>
+          <span class="flex gap-3 shrink-0">
+            ${a.senhaHash&&html`<button type="button" class="text-teal-700 font-semibold" onClick=${async()=>{if(!confirm('Redefinir a senha de '+a.nome+'?'))return;await DB.put('aqvs',{...a,senhaHash:''});await reload();notifySync('base');toast('Senha do Analista AQV redefinida.')}}>Redefinir senha</button>`}
+            <button type="button" class="text-red-600 font-semibold" onClick=${async()=>{if(!confirm('Remover analista AQV '+a.nome+'?'))return;await DB.del('aqvs',a.id);await reload();notifySync('base');toast('Analista AQV removido.')}}>Remover</button>
+          </span>
+        </li>`)}
+      </ul>
+    </div>
+
+    <${ModalConfirm}
+      open=${modalTipo==='alunosTurmas'}
+      titulo="Atenção: Zerar Alunos e Turmas"
+      mensagem=${`Os dados dos alunos e turmas serão zerados permanentemente (${D.alunos.length} aluno(s) e ${D.turmas.length} turma(s) serão removidos).
+
+Os cadastros de professores serão mantidos. Deseja continuar?`}
+      confirmarTexto="Sim, zerar alunos e turmas"
+      cancelarTexto="Cancelar"
+      variante="danger"
+      busy=${modalBusy}
+      onConfirm=${confirmarLimparAlunosTurmas}
+      onCancel=${()=>setModalTipo(null)}
+    />
+
+    <${ModalConfirm}
+      open=${modalTipo==='freqExcluidos'}
+      titulo="Limpar Frequências Órfãs"
+      mensagem="Deseja limpar a frequência dos alunos excluídos?"
+      confirmarTexto="Sim"
+      cancelarTexto="Cancelar"
+      variante="warning"
+      busy=${modalBusy}
+      onConfirm=${confirmarLimparFreqExcluidos}
+      onCancel=${()=>setModalTipo(null)}
+    />
+
+    <${ModalAdminAuth}
+      open=${!!pendingDestructive}
+      titulo=${pendingDestructive?.titulo}
+      descricao=${pendingDestructive?.descricao}
+      onSuccess=${()=>{const fn=pendingDestructive?.run;setPendingDestructive(null);fn&&fn()}}
+      onCancel=${()=>setPendingDestructive(null)}
+    />
+
+    <div class="grid gap-4 lg:grid-cols-2">
+      <div class=${card}>
+        <h2 class="font-bold text-lg mb-1">🔐 Segurança e Senha do Administrador</h2>
+        <p class="text-xs text-slate-500 mb-3">A senha mestra fica armazenada em hash SHA-256 no banco local. Altere a senha padrão (<code>123456</code>) no primeiro uso.</p>
+        <form onSubmit=${alterarSenhaAdmin} class="space-y-2">
+          <input type="password" autoComplete="current-password" class=${inp} placeholder="Senha atual do Administrador" value=${admAtual} onChange=${e=>setAdmAtual(e.target.value)}/>
+          <input type="password" autoComplete="new-password" class=${inp} placeholder="Nova senha (mínimo 6 caracteres)" value=${admNova} onChange=${e=>setAdmNova(e.target.value)}/>
+          <input type="password" autoComplete="new-password" class=${inp} placeholder="Confirmar nova senha" value=${admConf} onChange=${e=>setAdmConf(e.target.value)}/>
+          <button type="submit" class=${pri+' w-full'}>🔑 Atualizar Senha do Administrador</button>
+        </form>
+        <div class="mt-4 pt-3 border-t border-slate-100">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-slate-700">Integridade Criptográfica (SHA-256)</span>
+            <button type="button" class=${sec+' !py-1.5 !px-3 !text-xs'} onClick=${verificarIntegridade}>🛡️ Verificar registros</button>
+          </div>
+          ${integridade&&html`<div class="mt-2 rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-xs space-y-0.5">
+            <div>Verificado às <b>${integridade.ts}</b> · Total de chamadas: <b>${integridade.total}</b></div>
+            <div class="text-emerald-700">✓ Assinados e íntegros: <b>${integridade.assinados}</b></div>
+            ${integridade.semAssinatura>0&&html`<div class="text-slate-500">• Anteriores à assinatura: <b>${integridade.semAssinatura}</b></div>`}
+            <div class=${integridade.adulterados>0?'text-red-700 font-bold':'text-slate-600'}>${integridade.adulterados>0?`⚠ Divergências nas chamadas: ${integridade.adulterados}`:'✓ Nenhuma adulteração nas chamadas'}</div>
+            <div class=${integridade.chain?.broken>0?'text-red-700 font-bold':'text-emerald-700'}>${integridade.chain?.broken>0?`⚠ Quebras na cadeia de auditoria: ${integridade.chain.broken}`:`✓ Cadeia de auditoria íntegra (${integridade.chain?.total||0} evento(s))`}</div>
+          </div>`}
+        </div>
+      </div>
+
+      <div class=${card}>
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="font-bold text-lg">📜 Log de Auditoria</h2>
+          <button type="button" class=${sec+' !py-1 !px-2.5 !text-xs'} onClick=${carregarLogs}>↻ Atualizar</button>
+        </div>
+        <p class="text-xs text-slate-500 mb-3">Histórico das últimas 40 operações críticas realizadas no sistema.</p>
+        <ul class="max-h-64 overflow-y-auto divide-y divide-slate-100 text-xs">
+          ${!logs.length&&html`<li class="py-4 text-center text-slate-400">Nenhum evento registrado ainda.</li>`}
+          ${logs.map(l=>html`<li key=${l.id} class="py-2">
+            <div class="flex justify-between gap-2 font-semibold text-slate-700">
+              <span>${l.acao}</span>
+              <span class="text-slate-400 font-normal">${l.ts?new Date(l.ts).toLocaleString('pt-BR'):''}</span>
+            </div>
+            <div class="text-slate-600"><b>${l.ator}</b> — ${l.detalhe}</div>
+          </li>`)}
+        </ul>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---------- Tela 4: Ficha Individual ---------- */
+const FICHA_CAMPOS=[['responsavel','Responsável','text'],['telefone','Telefone / WhatsApp','tel'],['calcado','Nº Calçado (EPI)','number'],['caCalcado','CA do Calçado','text'],['camiseta','Tamanho Camiseta','camiseta'],['oculos','Óculos de Proteção (EPI)','oculos'],['caOculos','CA do Óculos','text']];
+function Ficha({D,reload,toast,userName}){
+  const [turma,setTurma]=useState(''),[q,setQ]=useState(''),[sel,setSel]=useState(null),[f,setF]=useState({});
+  const qDeb=useDebounced(q,200);
+  const tn=id=>D.turmas.find(t=>t.id===id)?.nome||'—';
+  const turmasOrd=useMemo(()=>[...D.turmas].sort((a,b)=>a.nome.localeCompare(b.nome)),[D.turmas]);
+  const alunos=useMemo(()=>D.alunos.filter(a=>(!turma||a.turmaId==turma)&&(!qDeb||norm(a.nome).includes(norm(qDeb)))).sort((a,b)=>a.nome.localeCompare(b.nome)),[D.alunos,turma,qDeb]);
+  const aluno=D.alunos.find(a=>a.id===sel);
+  useEffect(()=>{setF(aluno?.ficha||{})},[sel,D.alunos]);
+  const preenchida=a=>a.ficha&&Object.values(a.ficha).some(v=>String(v||'').trim());
+  const set=(k,v)=>setF(x=>({...x,[k]:v}));
+  async function salvar(){if(!aluno)return;await withDbLock(`aluno_${aluno.id}`,async()=>{const upd={...aluno,ficha:f,_updatedBy:userName||'Sistema',_updatedAt:new Date().toISOString()};upd._sig=await signRecord('aluno',upd);await DB.put('alunos',upd)});await logAudit(userName,'EDITAR_FICHA',`Aluno: ${aluno.nome}`);await reload();notifySync('base');toast('Ficha de '+aluno.nome+' salva.')}
+  const exportar=()=>{
+    if(!alunos.length)return toast('Nada para exportar.','err');
+    baixarPdf('Fichas Individuais','Turma: '+(turma?tn(+turma):'Todas')+'  |  '+alunos.length+' aluno(s)',['Aluno','E-mail Educacional','Curso','Turma',...FICHA_CAMPOS.map(c=>c[1])],alunos.map(a=>[a.nome,a.email||'-',a.curso||'-',tn(a.turmaId),...FICHA_CAMPOS.map(c=>a.ficha?.[c[0]]||'-')]),'fichas-individuais.pdf');
+    logAudit(userName,'EXPORTAR_PDF_FICHAS',`Turma: ${turma?tn(+turma):'Todas'} (${alunos.length} ficha(s))`);
+    toast('Fichas exportadas.');
+  };
+  const wa=String(f.telefone||'').replace(/\D/g,'');
+  const campo=([k,l,t])=>html`<label key=${k} class="block text-sm font-medium">${l}
+    ${t==='camiseta'?html`<select class=${inp} value=${f[k]||''} onChange=${e=>set(k,e.target.value)}><option value="">Selecione…</option>${['PP','P','M','G','GG','XG','XXG'].map(x=>html`<option key=${x}>${x}</option>`)}</select>`
+    :t==='oculos'?html`<select class=${inp} value=${f[k]||''} onChange=${e=>set(k,e.target.value)}><option value="">Selecione…</option><option>Sim</option><option>Não</option></select>`
+    :html`<input type=${t} inputMode=${t==='number'?'numeric':undefined} class=${inp} value=${f[k]||''} onChange=${e=>set(k,e.target.value)}/>`}</label>`;
+  return html`<div class="space-y-4">
+    <div class=${card+' grid gap-3 sm:grid-cols-3'}>
+      <label class="block text-sm font-medium">Turma<select class=${inp} value=${turma} onChange=${e=>{setTurma(e.target.value);setSel(null)}}><option value="">Todas as turmas</option>${turmasOrd.map(t=>html`<option key=${t.id} value=${t.id}>${t.nome}</option>`)}</select></label>
+      <label class="block text-sm font-medium">Buscar aluno<input class=${inp} placeholder="Digite o nome…" value=${q} onChange=${e=>setQ(e.target.value)}/></label>
+      <div class="flex items-end"><button class=${sec+' w-full'} onClick=${exportar}>⬇ Exportar fichas (PDF)</button></div>
+    </div>
+    <div class="grid gap-4 lg:grid-cols-3">
+      <div class=${card}><h3 class="font-bold mb-2">Alunos (${alunos.length})</h3>
+        <ul class="max-h-[28rem] overflow-y-auto divide-y divide-slate-100">${alunos.map(a=>html`<li key=${a.id}><button onClick=${()=>setSel(a.id)} class=${'w-full text-left px-2 py-2.5 rounded-lg flex items-center justify-between gap-2 '+(sel===a.id?'bg-indigo-100 text-indigo-900 font-semibold':'hover:bg-slate-50')}>
+          <span>${a.nome}<span class="block text-xs text-slate-400 font-normal">${tn(a.turmaId)}</span></span>
+          <span class=${'text-xs rounded-full px-2 py-0.5 '+(preenchida(a)?'bg-emerald-100 text-emerald-800':'bg-slate-100 text-slate-500')}>${preenchida(a)?'✓ Preenchida':'Vazia'}</span></button></li>`)}</ul>
+        ${!alunos.length&&html`<p class="text-slate-500 text-sm">Nenhum aluno encontrado.</p>`}</div>
+      <div class=${card+' lg:col-span-2'}>
+        ${!aluno?html`<p class="text-slate-500 text-center py-10">Selecione um aluno para abrir a ficha individual.</p>`:html`
+          <h2 class="font-bold text-lg">🧾 Ficha individual</h2>
+          <p class="text-sm text-slate-600 mb-3">${aluno.nome} · ${tn(aluno.turmaId)}${aluno.matricula?' · Mat. '+aluno.matricula:''}</p>
+          ${(aluno.email||aluno.curso||aluno.tipoCurso)&&html`<div class="mb-4 rounded-xl bg-indigo-50/70 border border-indigo-100 p-3 text-xs text-slate-700 space-y-1">
+            ${aluno.email&&html`<div><b>E-mail Google Educacional:</b> <a class="text-indigo-700 underline" href=${'mailto:'+aluno.email}>${aluno.email}</a></div>`}
+            ${aluno.curso&&html`<div><b>Curso:</b> ${aluno.curso}${aluno.tipoCurso?' ('+aluno.tipoCurso+')':''}</div>`}
+          </div>`}
+          <div class="grid gap-3 sm:grid-cols-2">${FICHA_CAMPOS.map(campo)}</div>
+          <div class="mt-5 flex flex-wrap gap-2 justify-end">
+            ${wa.length>=10&&html`<a class=${btn+'bg-emerald-600 text-white hover:bg-emerald-700'} target="_blank" rel="noopener" href=${'https://wa.me/'+(wa.length<=11?'55'+wa:wa)}>💬 Abrir WhatsApp</a>`}
+            <button class=${pri+' text-base'} onClick=${salvar}>💾 Salvar ficha</button></div>`}
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---------- Tela 5: Observações e Ocorrências ---------- */
+function Ocorrencias({D,reload,toast,nome,isAdmin}){
+  const vazio=()=>({autor:nome||'',data:hoje(),texto:''});
+  const [turma,setTurma]=useState(''),[q,setQ]=useState(''),[sel,setSel]=useState(null),[f,setF]=useState(vazio()),[edit,setEdit]=useState(null);
+  const qDeb=useDebounced(q,200);
+  const tn=id=>D.turmas.find(t=>t.id===id)?.nome||'—';
+  const turmasOrd=useMemo(()=>[...D.turmas].sort((a,b)=>a.nome.localeCompare(b.nome)),[D.turmas]);
+  const alunos=useMemo(()=>D.alunos.filter(a=>(!turma||a.turmaId==turma)&&(!qDeb||norm(a.nome).includes(norm(qDeb)))).sort((a,b)=>a.nome.localeCompare(b.nome)),[D.alunos,turma,qDeb]);
+  const aluno=D.alunos.find(a=>a.id===sel);
+  const lista=[...(aluno?.ocorrencias||[])].sort((a,b)=>b.data.localeCompare(a.data)||b.id-a.id);
+  useEffect(()=>{setEdit(null);setF(x=>({...vazio(),autor:x.autor}))},[sel]);
+  const limpar=()=>{setEdit(null);setF(x=>({...vazio(),autor:x.autor}))};
+  async function salvar(){
+    if(!aluno)return;
+    if(!f.autor.trim()||!f.data||!f.texto.trim())return toast('Preencha responsável, data e ocorrência.','err');
+    await withDbLock(`aluno_${aluno.id}`,async()=>{
+      const atual=(await DB.all('alunos')).find(x=>x.id===aluno.id)||aluno;
+      const lst=atual.ocorrencias||[],reg={autor:f.autor.trim(),data:f.data,texto:f.texto.trim(),criadoPor:nome||'Administrador'};
+      const nova=edit?lst.map(o=>o.id===edit?{...o,autor:reg.autor,data:reg.data,texto:reg.texto}:o):[...lst,{id:Date.now(),...reg}];
+      const upd={...atual,ocorrencias:nova};
+      upd._sig=await signRecord('aluno',upd);
+      await DB.put('alunos',upd);
+    });
+    await logAudit(nome||'Administrador',edit?'EDITAR_OCORRENCIA':'INCLUIR_OCORRENCIA',`Aluno: ${aluno.nome}`);
+    await reload();notifySync('base');
+    toast(edit?'Ocorrência atualizada.':'Ocorrência registrada.');limpar();
+  }
+  const podeEditarOcorr=o=>isAdmin||!o.criadoPor||norm(o.criadoPor)===norm(nome||'')||norm(o.autor||'')===norm(nome||'');
+  async function remover(o){
+    if(!podeEditarOcorr(o))return toast('Somente o autor desta ocorrência ou o Administrador pode removê-la.','err');
+    if(!confirm('Remover esta ocorrência?'))return;
+    await withDbLock(`aluno_${aluno.id}`,async()=>{
+      const atual=(await DB.all('alunos')).find(x=>x.id===aluno.id)||aluno;
+      const upd={...atual,ocorrencias:(atual.ocorrencias||[]).filter(x=>x.id!==o.id)};
+      upd._sig=await signRecord('aluno',upd);
+      await DB.put('alunos',upd);
+    });
+    await logAudit(nome||'Administrador','EXCLUIR_OCORRENCIA',`Aluno: ${aluno.nome} | Registro de ${dmy(o.data)}`);
+    await reload();notifySync('base');
+    if(edit===o.id)limpar();toast('Ocorrência removida.');
+  }
+  const exportar=()=>{
+    const rows=alunos.flatMap(a=>(a.ocorrencias||[]).map(o=>[a.nome,tn(a.turmaId),dmy(o.data),o.autor,o.texto]));
+    if(!rows.length)return toast('Nenhuma ocorrência para exportar.','err');
+    rows.sort((x,y)=>x[0].localeCompare(y[0]));
+    baixarPdf('Observações e Ocorrências','Turma: '+(turma?tn(+turma):'Todas')+'  |  '+rows.length+' registro(s)',['Aluno','Turma','Data','Responsável pela anotação','Ocorrência'],rows,'ocorrencias.pdf');logAudit(nome||'Administrador','EXPORTAR_PDF_OCORRENCIAS',`${rows.length} ocorrência(s) exportadas`);toast('Ocorrências exportadas.');
+  };
+  return html`<div class="space-y-4">
+    <div class=${card+' grid gap-3 sm:grid-cols-3'}>
+      <label class="block text-sm font-medium">Turma<select class=${inp} value=${turma} onChange=${e=>{setTurma(e.target.value);setSel(null)}}><option value="">Todas as turmas</option>${turmasOrd.map(t=>html`<option key=${t.id} value=${t.id}>${t.nome}</option>`)}</select></label>
+      <label class="block text-sm font-medium">Buscar aluno<input class=${inp} placeholder="Digite o nome…" value=${q} onChange=${e=>setQ(e.target.value)}/></label>
+      <div class="flex items-end"><button class=${sec+' w-full'} onClick=${exportar}>⬇ Exportar ocorrências (PDF)</button></div>
+    </div>
+    <div class="grid gap-4 lg:grid-cols-3">
+      <div class=${card}><h3 class="font-bold mb-2">Alunos (${alunos.length})</h3>
+        <ul class="max-h-[28rem] overflow-y-auto divide-y divide-slate-100">${alunos.map(a=>html`<li key=${a.id}><button onClick=${()=>setSel(a.id)} class=${'w-full text-left px-2 py-2.5 rounded-lg flex items-center justify-between gap-2 '+(sel===a.id?'bg-indigo-100 text-indigo-900 font-semibold':'hover:bg-slate-50')}>
+          <span>${a.nome}<span class="block text-xs text-slate-400 font-normal">${tn(a.turmaId)}</span></span>
+          ${(a.ocorrencias||[]).length>0&&html`<span class="text-xs rounded-full px-2 py-0.5 bg-amber-100 text-amber-800">${a.ocorrencias.length}</span>`}</button></li>`)}</ul>
+        ${!alunos.length&&html`<p class="text-slate-500 text-sm">Nenhum aluno encontrado.</p>`}</div>
+      <div class=${card+' lg:col-span-2'}>
+        ${!aluno?html`<p class="text-slate-500 text-center py-10">Selecione um aluno para ver e registrar ocorrências.</p>`:html`
+          <h2 class="font-bold text-lg">📝 Observações e Ocorrências</h2>
+          <p class="text-sm text-slate-600 mb-4">${aluno.nome} · ${tn(aluno.turmaId)}</p>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label class="block text-sm font-medium sm:col-span-2">Responsável pela anotação<input list="lista-profs" class=${inp} placeholder="Nome de quem está registrando" value=${f.autor} onChange=${e=>setF({...f,autor:e.target.value})}/></label>
+            <datalist id="lista-profs">${D.professores.map(p=>html`<option key=${p.id} value=${p.nome}/>`)}</datalist>
+            <label class="block text-sm font-medium">Data<input type="date" class=${inp} value=${f.data} onChange=${e=>setF({...f,data:e.target.value})}/></label>
+            <label class="block text-sm font-medium sm:col-span-3">Ocorrência<textarea rows="4" class=${inp} placeholder="Descreva a observação ou ocorrência…" value=${f.texto} onChange=${e=>setF({...f,texto:e.target.value})}></textarea></label>
+          </div>
+          <div class="mt-4 flex flex-wrap gap-2 justify-end">
+            ${edit&&html`<button class=${sec} onClick=${limpar}>Cancelar edição</button>`}
+            <button class=${pri+' text-base'} onClick=${salvar}>${edit?'💾 Atualizar ocorrência':'➕ Registrar ocorrência'}</button></div>
+          <h3 class="font-bold mt-6 mb-2">Histórico (${lista.length})</h3>
+          ${!lista.length&&html`<p class="text-sm text-slate-500">Nenhuma ocorrência registrada para este aluno.</p>`}
+          <ul class="space-y-2">${lista.map(o=>html`<li key=${o.id} class=${'rounded-lg border p-3 '+(edit===o.id?'border-indigo-500 bg-indigo-50':'border-slate-200 bg-slate-50')}>
+            <div class="flex flex-wrap justify-between gap-2 text-xs text-slate-500"><span><b class="text-slate-700">${dmy(o.data)}</b> · por ${o.autor}</span>
+              ${podeEditarOcorr(o)
+  ?html`<span class="flex gap-3 font-semibold"><button class="text-indigo-700" onClick=${()=>{setEdit(o.id);setF({autor:o.autor,data:o.data,texto:o.texto})}}>Editar</button><button class="text-red-600" onClick=${()=>remover(o)}>Remover</button></span>`
+  :html`<span class="text-slate-400 italic">🔒 Protegida</span>`}</div>
+            <p class="mt-1 text-sm whitespace-pre-wrap">${o.texto}</p></li>`)}</ul>`}
+      </div>
+    </div>
+  </div>`;
+}
+
+
+/* ---------- Tela 6: Módulo Independente AQV (Fila, Grade Diária, Histórico Protegido e Devolutivas) ---------- */
+function AcompanhamentoAQV({D,reload,toast,userName,isAdmin,isAQV=false,fixoProf=null,initialSubModulo='fila',syncTick}){
+  const [subModulo,setSubModulo]=useState(initialSubModulo);
+  const [filtroStatusFila,setFiltroStatusFila]=useState('Pendentes');
+  const defPer=useMemo(()=>defaultPeriodoSemestre(),[]);
+  const [turma,setTurma]=useState('');
+  const [ini,setIni]=useState(defPer.ini);
+  const [fim,setFim]=useState(defPer.fim);
+  const [busca,setBusca]=useState('');
+  const [chamadasTurma,setChamadasTurma]=useState([]);
+  const [loading,setLoading]=useState(false);
+  const [salvoStatus,setSalvoStatus]=useState('Salvo automaticamente ✓');
+  const [fichaAlunoId,setFichaAlunoId]=useState(null);
+  const [obsAlunoId,setObsAlunoId]=useState(null);
+  const [showResumoObs,setShowResumoObs]=useState(false);
+  const gridRef=useRef(null);
+  const todayColRef=useRef(null);
+  const buscaDeb=useDebounced(busca,200);
+
+  const turmasOrd=useMemo(()=>[...D.turmas].sort((a,b)=>a.nome.localeCompare(b.nome)),[D.turmas]);
+  useEffect(()=>{
+    if(!turma&&turmasOrd.length)setTurma(String(turmasOrd[0].id));
+  },[turmasOrd,turma]);
+
+  const turmaObj=useMemo(()=>D.turmas.find(t=>t.id==turma),[D.turmas,turma]);
+  const alunos=useMemo(()=>D.alunos
+    .filter(a=>a.turmaId==turma&&(!buscaDeb||norm(a.nome).includes(norm(buscaDeb))))
+    .sort((a,b)=>a.nome.localeCompare(b.nome)),[D.alunos,turma,buscaDeb]);
+
+  const fetchChamadas=useCallback(async()=>{
+    if(!turma){setChamadasTurma([]);return}
+    setLoading(true);
+    const all=await DB.all('chamadas');
+    setChamadasTurma(all.filter(c=>c.turmaId==turma));
+    setLoading(false);
+  },[turma]);
+
+  useEffect(()=>{fetchChamadas()},[fetchChamadas,syncTick]);
+
+  const diasUteis=useMemo(()=>{
+    if(!ini||!fim||ini>fim)return[];
+    return getDiasUteisIntervalo(ini,fim);
+  },[ini,fim]);
+
+  const hojeIso=hoje();
+
+  const irParaHoje=useCallback(()=>{
+    if(!diasUteis.some(d=>d.iso===hojeIso)){
+      const y=new Date().getFullYear();
+      setIni(`${y}-01-01`);
+      setFim(`${y}-12-31`);
+      setTimeout(()=>{
+        todayColRef.current?.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});
+      },120);
+      return;
+    }
+    todayColRef.current?.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});
+  },[diasUteis,hojeIso]);
+
+  useEffect(()=>{
+    if(diasUteis.length&&todayColRef.current){
+      todayColRef.current.scrollIntoView({behavior:'auto',inline:'center',block:'nearest'});
+    }
+  },[turma,diasUteis.length]);
+
+  const cellMap=useMemo(()=>{
+    const m=new Map();
+    for(const c of chamadasTurma){
+      const per=c.periodo||'Manhã';
+      m.set(`${c.alunoId}|${c.data}|${per}`,c);
+    }
+    return m;
+  },[chamadasTurma]);
+
+  const statsPorAluno=useMemo(()=>{
+    const m=new Map();
+    for(const a of alunos){
+      const cs=chamadasTurma.filter(c=>c.alunoId===a.id&&(!ini||c.data>=ini)&&(!fim||c.data<=fim));
+      let P=0,T=0,F=0;
+      for(const c of cs){
+        if(c.status==='P')P++;
+        else if(c.status==='T')T++;
+        else if(c.status==='F')F++;
+      }
+      const total=P+T+F;
+      const pct=total?Math.round(((P+T)/total)*100):100;
+      m.set(a.id,{total,P,T,F,pct});
+    }
+    return m;
+  },[alunos,chamadasTurma,ini,fim]);
+
+  async function alternarCelula(aluno,dataIso,periodo){
+    const key=`${turma}|${dataIso}|${periodo}|${aluno.id}`;
+    const atual=cellMap.get(`${aluno.id}|${dataIso}|${periodo}`);
+    const ordem=[null,'P','F','T'];
+    const stAtual=atual?atual.status:null;
+    const prox=ordem[(ordem.indexOf(stAtual)+1)%ordem.length];
+
+    setSalvoStatus('Salvando…');
+    try{
+      await withDbLock(`aqv_${turma}_${dataIso}_${periodo}_${aluno.id}`,async()=>{
+        if(!prox){
+          const dels=[key];
+          if(periodo==='Manhã')dels.push(`${turma}|${dataIso}|${aluno.id}`);
+          await DB.batchChamadas([],dels);
+        }else{
+          const dels=periodo==='Manhã'?[`${turma}|${dataIso}|${aluno.id}`]:[];
+          const reg={
+            key,
+            turmaId:+turma,
+            data:dataIso,
+            periodo,
+            alunoId:aluno.id,
+            profId:atual?.profId||(fixoProf?+fixoProf:0),
+            status:prox,
+            obs:atual?.obs||'',
+            _updatedBy:userName||'AQV',
+            _updatedAt:new Date().toISOString()
+          };
+          reg._sig=await signRecord('chamada',reg);
+          await DB.batchChamadas([reg],dels);
+        }
+      });
+      await fetchChamadas();
+      notifySync('chamadas',{turmaId:+turma,data:dataIso,periodo});
+      setSalvoStatus('Salvo automaticamente ✓');
+    }catch(err){
+      console.error(err);
+      setSalvoStatus('Erro ao salvar');
+      toast('Não foi possível atualizar a célula de frequência.','err');
+    }
+  }
+
+  function exportarRelatorioEPIs(){
+    if(!alunos.length)return toast('Nenhum aluno na turma selecionada.','err');
+    baixarPdf(
+      'Relatório de EPIs / Uniformes — AQV',
+      `Turma: ${turmaObj?.nome||'—'}  |  ${alunos.length} aluno(s)`,
+      ['Aluno','Matrícula','Responsável','Telefone','Calçado (EPI)','CA Calçado','Camiseta','Óculos (EPI)','CA Óculos'],
+      alunos.map(a=>[
+        a.nome,
+        a.matricula||'-',
+        a.ficha?.responsavel||'-',
+        a.ficha?.telefone||'-',
+        a.ficha?.calcado||'-',
+        a.ficha?.caCalcado||'-',
+        a.ficha?.camiseta||'-',
+        a.ficha?.oculos||'-',
+        a.ficha?.caOculos||'-'
+      ]),
+      `relatorio-epis-aqv-${norm(turmaObj?.nome||'turma').replace(/\s+/g,'-')}.pdf`
+    );
+    logAudit(userName||'AQV','EXPORTAR_PDF_EPIS_AQV',`Turma: ${turmaObj?.nome||'—'}`);
+    toast('Relatório de EPIs / Uniformes exportado.');
+  }
+
+  function exportarRelatorioObsAQV(){
+    const rows=alunos.flatMap(a=>(a.obsAQV||[]).map(o=>[
+      a.nome,
+      o.data?dmy(o.data):'-',
+      o.categoria||'Geral',
+      o.status||'Aberto',
+      `${o.autor||'Docente'} (${o.perfil||'Docente'})`,
+      o.texto||''
+    ]));
+    if(!rows.length)return toast('Nenhuma observação AQV registrada nesta turma.','err');
+    baixarPdf(
+      'Relatório de Observações Gerais — AQV',
+      `Turma: ${turmaObj?.nome||'—'}  |  ${rows.length} registro(s)`,
+      ['Aluno','Data','Categoria','Status','Registrado por','Observação Geral AQV'],
+      rows,
+      `relatorio-obs-aqv-${norm(turmaObj?.nome||'turma').replace(/\s+/g,'-')}.pdf`
+    );
+    logAudit(userName||'AQV','EXPORTAR_PDF_OBS_AQV',`Turma: ${turmaObj?.nome||'—'} (${rows.length} obs.)`);
+    toast('Relatório de Observações AQV exportado.');
+  }
+
+  const totalObsTurma=useMemo(()=>alunos.reduce((acc,a)=>acc+(a.obsAQV||[]).length,0),[alunos]);
+  const renderCell=(aluno,dia,per)=>{
+    const c=cellMap.get(`${aluno.id}|${dia.iso}|${per}`);
+    const st=c?.status||'';
+    const isHoje=dia.iso===hojeIso;
+    let cls='bg-white text-slate-300 hover:bg-slate-50';
+    let label='·';
+    if(st==='P'){cls='bg-emerald-100/90 text-emerald-700 font-bold hover:bg-emerald-200/80';label='P'}
+    else if(st==='F'){cls='bg-rose-100/90 text-rose-700 font-bold hover:bg-rose-200/80';label='F'}
+    else if(st==='T'){cls='bg-amber-100/90 text-amber-700 font-bold hover:bg-amber-200/80';label='A'}
+    else if(isHoje){cls='bg-indigo-50/40 text-slate-300 hover:bg-indigo-100/60'}
+    return html`<td key=${dia.iso+'-'+per} onClick=${()=>alternarCelula(aluno,dia.iso,per)}
+      title=${`${aluno.nome} • ${dia.dm} (${dia.sem}) - ${per}: ${st==='P'?'Presente':st==='F'?'Falta':st==='T'?'Atraso (A)':'Sem registro'} (clique para alternar)`}
+      class=${'border-b border-r border-slate-200 text-center text-xs select-none cursor-pointer transition min-w-[46px] h-12 '+cls}>
+      ${label}
+    </td>`;
+  };
+
+  return html`<div class="space-y-3">
+    
+    <div class="bg-white rounded-xl shadow-sm border border-slate-200 p-3 sm:p-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <button type="button" onClick=${()=>setTurma('')} title="Trocar turma"
+            class="rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700">← Turmas</button>
+          <select aria-label="Selecionar Turma AQV" value=${turma} onChange=${e=>setTurma(e.target.value)}
+            class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-base font-extrabold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+            <option value="">Selecione a turma…</option>
+            ${turmasOrd.map(t=>html`<option key=${t.id} value=${t.id}>${t.nome}</option>`)}
+          </select>
+          ${turmaObj?.tipoCurso&&html`<span class="rounded-md bg-indigo-100 text-indigo-800 px-2.5 py-0.5 text-xs font-bold">${turmaObj.tipoCurso}</span>`}
+          <span class="rounded-md bg-emerald-100 text-emerald-800 px-2.5 py-0.5 text-xs font-bold">Hoje: ${dmy(hojeIso)}</span>
+          <span class="text-xs text-slate-500 hidden md:inline">${userName||'Analista AQV'} · Acompanhamento AQV</span>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" onClick=${()=>setShowResumoObs(v=>!v)} title="Painel de Observações Gerais AQV da Turma"
+            class=${'rounded-lg border px-2.5 py-1.5 text-xs font-bold flex items-center gap-1.5 transition '+(showResumoObs?'bg-teal-700 text-white border-teal-700':'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300')}>
+            <span>💬</span><span>Obs. AQV (${totalObsTurma})</span>
+          </button>
+          <button type="button" onClick=${irParaHoje}
+            class="rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700">Ir para Hoje</button>
+          <button type="button" onClick=${exportarRelatorioEPIs}
+            class="rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 px-3 py-1.5 text-xs font-bold text-amber-900">Relatório EPIs / Uniformes</button>
+          <button type="button" onClick=${exportarRelatorioObsAQV}
+            class="rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 text-xs font-bold text-indigo-800">Relatório Obs. (PDF)</button>
+          <span class="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">${salvoStatus}</span>
+        </div>
+      </div>
+
+      
+      <div class="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+        <div class="flex flex-wrap items-center gap-2">
+          <span>Clique na célula para alternar:</span>
+          <span class="inline-flex items-center gap-1 font-semibold text-emerald-800"><span class="inline-block rounded bg-emerald-100 px-1.5 py-0.5 text-emerald-700 font-bold">P</span> Presente</span>
+          <span class="inline-flex items-center gap-1 font-semibold text-rose-800"><span class="inline-block rounded bg-rose-100 px-1.5 py-0.5 text-rose-700 font-bold">F</span> Falta</span>
+          <span class="inline-flex items-center gap-1 font-semibold text-amber-800"><span class="inline-block rounded bg-amber-100 px-1.5 py-0.5 text-amber-700 font-bold">A</span> Atraso</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input type="text" placeholder="Filtrar aluno…" value=${busca} onChange=${e=>setBusca(e.target.value)}
+            class="rounded-md border border-slate-300 px-2 py-1 text-xs w-36 focus:outline-none focus:ring-1 focus:ring-indigo-500"/>
+          <span class="font-semibold text-slate-700">Período:</span>
+          <input type="date" aria-label="Data inicial" value=${ini} onChange=${e=>setIni(e.target.value)} class="rounded-md border border-slate-300 px-2 py-1 text-xs"/>
+          <span>a</span>
+          <input type="date" aria-label="Data final" value=${fim} onChange=${e=>setFim(e.target.value)} class="rounded-md border border-slate-300 px-2 py-1 text-xs"/>
+        </div>
+      </div>
+    </div>
+
+    
+    <div class="flex flex-wrap items-center gap-2 bg-white rounded-xl border border-slate-200 p-2 shadow-2xs">
+      ${[
+        ['fila','📥 Fila de Encaminhamentos'],
+        ['grade','📅 Grade Diária de Frequência'],
+        ['historico','🔒 Histórico Protegido AQV']
+      ].map(([id,lbl])=>{
+        const todosCasos=D.alunos.flatMap(a=>(a.obsAQV||[]).map(o=>({...o,alunoId:a.id,alunoNome:a.nome,turmaId:a.turmaId})));
+        const qtdPendentes=todosCasos.filter(o=>(o.status||'Aberto')!=='Concluído').length;
+        return html`<button key=${id} type="button" onClick=${()=>setSubModulo(id)}
+          class=${'rounded-lg px-3.5 py-2 text-xs sm:text-sm font-bold transition flex items-center gap-2 '+(subModulo===id?'bg-teal-700 text-white shadow-xs':'text-slate-700 hover:bg-slate-100')}>
+          <span>${lbl}</span>
+          ${id==='fila'&&html`<span class=${'rounded-full px-2 py-0.5 text-[11px] '+(subModulo===id?'bg-teal-900 text-teal-100':'bg-amber-100 text-amber-900')}>${qtdPendentes}</span>`}
+          ${id==='historico'&&html`<span class=${'rounded-full px-2 py-0.5 text-[11px] '+(subModulo===id?'bg-teal-900 text-teal-100':'bg-slate-200 text-slate-700')}>${todosCasos.length}</span>`}
+        </button>`;
+      })}
+    </div>
+
+    
+    ${subModulo==='fila'&&(()=>{
+      const turmaMap=new Map(D.turmas.map(t=>[t.id,t.nome]));
+      const todosCasos=D.alunos.flatMap(a=>(a.obsAQV||[]).map(o=>({...o,alunoId:a.id,alunoNome:a.nome,turmaId:a.turmaId,turmaNome:turmaMap.get(a.turmaId)||'—'})))
+        .filter(o=>!turma||String(o.turmaId)===String(turma))
+        .filter(o=>!buscaDeb||norm(o.alunoNome).includes(norm(buscaDeb))||norm(o.texto||'').includes(norm(buscaDeb)))
+        .filter(o=>{
+          if(filtroStatusFila==='Pendentes')return (o.status||'Aberto')!=='Concluído';
+          if(filtroStatusFila==='Todos')return true;
+          return (o.status||'Aberto')===filtroStatusFila;
+        })
+        .sort((x,y)=>{
+          const prioPeso={Urgente:3,'Atenção':2,Normal:1};
+          return (prioPeso[y.prioridade||'Normal']||1)-(prioPeso[x.prioridade||'Normal']||1)||(y.data||'').localeCompare(x.data||'');
+        });
+      return html`<div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h3 class="font-bold text-base text-teal-950">📥 Fila de Encaminhamentos dos Docentes</h3>
+            <p class="text-xs text-slate-500">Clique em um encaminhamento para registrar atendimento, alterar status e enviar devolutiva ao docente.</p>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            ${['Pendentes','Aberto','Em acompanhamento','Encaminhado','Concluído','Todos'].map(st=>html`
+              <button key=${st} type="button" onClick=${()=>setFiltroStatusFila(st)}
+                class=${'rounded-full px-3 py-1 text-xs font-bold border transition '+(filtroStatusFila===st?'bg-teal-700 text-white border-teal-700':'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100')}>
+                ${st}
+              </button>
+            `)}
+          </div>
+        </div>
+        ${!todosCasos.length
+          ?html`<div class="py-10 text-center text-sm text-slate-500">Nenhum encaminhamento encontrado para este filtro.</div>`
+          :html`<div class="grid gap-3 md:grid-cols-2">
+            ${todosCasos.map(o=>html`<div key=${o.alunoId+'-'+o.id} onClick=${()=>setObsAlunoId(o.alunoId)}
+              class="cursor-pointer rounded-xl border border-slate-200 hover:border-teal-400 bg-slate-50/40 hover:bg-teal-50/30 p-4 transition space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span class="font-mono text-[11px] font-bold text-slate-500 mr-2">#${o.protocolo||String(o.id).slice(-6)}</span>
+                  <span class="font-bold text-sm text-slate-900">${o.alunoNome}</span>
+                  <span class="block text-xs text-slate-500">${o.turmaNome} · Encaminhado por <b>${o.autor||'Docente'}</b> em ${o.data?dmy(o.data):''}</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  ${o.prioridade&&o.prioridade!=='Normal'&&html`<span class=${'rounded-md px-2 py-0.5 text-[11px] font-bold '+(o.prioridade==='Urgente'?'bg-red-100 text-red-800':'bg-amber-100 text-amber-800')}>${o.prioridade}</span>`}
+                  <span class=${'rounded-full border px-2.5 py-0.5 text-[11px] font-bold '+(AQV_STATUS_COR[o.status||'Aberto']||'')}>${o.status||'Aberto'}</span>
+                </div>
+              </div>
+              <div class="text-xs font-semibold text-teal-800">${o.categoria||'Geral'}</div>
+              <p class="text-sm text-slate-700 line-clamp-3 whitespace-pre-wrap">${o.texto}</p>
+              <div class="pt-2 border-t border-slate-200/70 flex items-center justify-between text-xs">
+                <span class="text-slate-500">${(o.devolutivas||[]).length?`↩️ ${o.devolutivas.length} devolutiva(s) emitida(s)`:'⏳ Aguardando devolutiva ao docente'}</span>
+                <span class="font-bold text-teal-700">Abrir e responder →</span>
+              </div>
+            </div>`)}
+          </div>`}
+      </div>`;
+    })()}
+
+    
+    ${subModulo==='historico'&&(()=>{
+      const turmaMap=new Map(D.turmas.map(t=>[t.id,t.nome]));
+      const todosCasos=D.alunos.flatMap(a=>(a.obsAQV||[]).map(o=>({...o,alunoId:a.id,alunoNome:a.nome,turmaId:a.turmaId,turmaNome:turmaMap.get(a.turmaId)||'—'})))
+        .filter(o=>!turma||String(o.turmaId)===String(turma))
+        .filter(o=>!buscaDeb||norm(o.alunoNome).includes(norm(buscaDeb))||norm(o.texto||'').includes(norm(buscaDeb)))
+        .sort((x,y)=>(y.data||'').localeCompare(x.data||'')||(y.id||0)-(x.id||0));
+      return html`<div class="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h3 class="font-bold text-base text-slate-900">🔒 Histórico Protegido de Atendimentos e Devolutivas AQV</h3>
+            <p class="text-xs text-slate-500">Registros imutáveis com protocolo, trilha de auditoria e verificação de integridade SHA-256.</p>
+          </div>
+          <span class="rounded-lg bg-slate-100 px-3 py-1.5 text-xs font-bold text-slate-700">${todosCasos.length} registro(s) protegido(s)</span>
+        </div>
+        ${!todosCasos.length
+          ?html`<div class="py-10 text-center text-sm text-slate-500">Nenhum registro no histórico protegido AQV.</div>`
+          :html`<div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm min-w-[780px]">
+            <thead><tr class="text-left text-slate-600 border-b-2 border-slate-200">
+              <th class="py-2 pr-2">Protocolo / Data</th>
+              <th class="px-2">Aluno / Turma</th>
+              <th class="px-2">Categoria</th>
+              <th class="px-2">Origem</th>
+              <th class="px-2">Status</th>
+              <th class="px-2">Devolutivas</th>
+              <th class="px-2 text-right">Ação</th>
+            </tr></thead>
+            <tbody class="divide-y divide-slate-100">
+              ${todosCasos.map(o=>html`<tr key=${o.alunoId+'-'+o.id} class="hover:bg-slate-50">
+                <td class="py-2.5 pr-2 font-mono text-xs"><div class="font-bold text-slate-800">#${o.protocolo||String(o.id).slice(-6)}</div><div class="text-slate-400">${o.data?dmy(o.data):''}</div></td>
+                <td class="px-2"><div class="font-bold text-slate-900">${o.alunoNome}</div><div class="text-xs text-slate-500">${o.turmaNome}</div></td>
+                <td class="px-2 text-xs font-semibold text-teal-800">${o.categoria||'Geral'}</td>
+                <td class="px-2 text-xs text-slate-600">${o.autor||'Docente'}</td>
+                <td class="px-2"><span class=${'rounded-full border px-2 py-0.5 text-[11px] font-bold '+(AQV_STATUS_COR[o.status||'Aberto']||'')}>${o.status||'Aberto'}</span></td>
+                <td class="px-2 text-xs">${(o.devolutivas||[]).length} devolutiva(s)</td>
+                <td class="px-2 text-right"><button type="button" onClick=${()=>setObsAlunoId(o.alunoId)} class="rounded-lg bg-teal-700 hover:bg-teal-800 text-white px-3 py-1 text-xs font-bold">Visualizar</button></td>
+              </tr>`)}
+            </tbody>
+          </table></div>`}
+      </div>`;
+    })()}
+
+    
+    ${showResumoObs&&subModulo==='grade'&&html`<div class="bg-teal-50/80 border border-teal-200 rounded-xl p-4 space-y-2">
+      <div class="flex items-center justify-between">
+        <h3 class="font-bold text-sm text-teal-950">🩺 Observações Gerais Registradas para o AQV — ${turmaObj?.nome||''}</h3>
+        <button type="button" onClick=${()=>setShowResumoObs(false)} class="text-xs font-semibold text-teal-800 hover:underline">Ocultar</button>
+      </div>
+      ${!totalObsTurma
+        ?html`<p class="text-xs text-teal-800">Nenhuma observação geral AQV registrada para os alunos desta turma.</p>`
+        :html`<div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          ${alunos.flatMap(a=>(a.obsAQV||[]).map(o=>({...o,alunoId:a.id,alunoNome:a.nome})))
+            .sort((x,y)=>(y.data||'').localeCompare(x.data||''))
+            .map(o=>html`<div key=${o.alunoId+'-'+o.id} onClick=${()=>setObsAlunoId(o.alunoId)}
+              class="cursor-pointer rounded-lg bg-white border border-teal-200 p-3 hover:shadow-sm transition">
+              <div class="flex items-center justify-between gap-1 text-xs">
+                <span class="font-bold text-slate-900 truncate">${o.alunoNome}</span>
+                <span class=${'rounded-full border px-2 py-0.5 text-[10px] font-bold '+(AQV_STATUS_COR[o.status||'Aberto']||'')}>${o.status||'Aberto'}</span>
+              </div>
+              <div class="text-[11px] text-teal-800 font-semibold mt-0.5">${o.categoria||'Geral'} · ${o.data?dmy(o.data):''}</div>
+              <p class="mt-1 text-xs text-slate-600 line-clamp-2">${o.texto}</p>
+            </div>`)}
+        </div>`}
+    </div>`}
+
+    
+    ${subModulo==='grade'&&(!turma?html`<div class=${card+' text-center py-10 text-slate-500'}>Selecione uma turma acima para abrir o acompanhamento diário AQV.</div>`
+    :loading?html`<div class=${card+' text-center py-10 text-slate-500'}>Carregando grade de acompanhamento…</div>`
+    :html`<div ref=${gridRef} class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-x-auto max-h-[74vh]">
+      <table class="border-collapse text-left w-max min-w-full">
+        <thead class="sticky top-0 z-20 bg-slate-50 shadow-2xs">
+          <tr>
+            <th rowspan="2" class="sticky left-0 z-30 bg-slate-50 border-b border-r border-slate-200 px-3 py-2 min-w-[270px] max-w-[290px] text-xs font-bold text-slate-700 align-bottom">
+              Aluno / Frequência
+            </th>
+            ${diasUteis.map(d=>{
+              const isHoje=d.iso===hojeIso;
+              return html`<th key=${d.iso} colspan="2" ref=${isHoje?todayColRef:null}
+                class=${'border-b border-r border-slate-200 px-1 py-1.5 text-center '+(isHoje?'bg-indigo-100/90 text-indigo-950':'bg-slate-50 text-slate-800')}>
+                <div class="text-xs font-extrabold leading-tight">${d.dm}</div>
+                <div class=${'text-[11px] font-medium '+(isHoje?'text-indigo-700 font-bold':'text-slate-400')}>${d.sem}</div>
+              </th>`;
+            })}
+          </tr>
+          <tr>
+            ${diasUteis.flatMap(d=>{
+              const isHoje=d.iso===hojeIso;
+              const subCls='border-b border-r border-slate-200 px-1 py-1 text-center text-[11px] font-semibold '+(isHoje?'bg-indigo-100/70 text-indigo-900':'bg-slate-50 text-slate-600');
+              return [
+                html`<th key=${d.iso+'-m'} class=${subCls}>Manhã</th>`,
+                html`<th key=${d.iso+'-t'} class=${subCls}>Tarde</th>`
+              ];
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          ${!alunos.length&&html`<tr><td colspan=${1+diasUteis.length*2} class="p-6 text-center text-sm text-slate-500">Nenhum aluno encontrado nesta turma.</td></tr>`}
+          ${alunos.map(a=>{
+            const st=statsPorAluno.get(a.id)||{pct:100};
+            const qtdObs=(a.obsAQV||[]).length;
+            return html`<tr key=${a.id} class="hover:bg-slate-50/70">
+              <td class="sticky left-0 z-10 bg-white border-b border-r border-slate-200 px-3 py-2 min-w-[270px] max-w-[290px]">
+                <div class="flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="font-bold text-xs sm:text-sm text-slate-900 truncate" title=${a.nome}>${a.nome}</div>
+                    <div class=${'text-xs font-extrabold '+(st.pct<75?'text-rose-600':'text-emerald-600')}>${st.pct}% freq.</div>
+                  </div>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <button type="button" onClick=${()=>setFichaAlunoId(a.id)}
+                      class="rounded-md border border-slate-300 bg-white hover:bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 transition">Ficha</button>
+                    <button type="button" onClick=${()=>setObsAlunoId(a.id)}
+                      class=${'rounded-md border px-2.5 py-1 text-xs font-semibold transition '+(qtdObs>0?'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100':'border-slate-300 bg-white text-slate-700 hover:bg-slate-100')}>
+                      ${qtdObs>0?`Obs. (${qtdObs})`:'Obs.'}
+                    </button>
+                  </div>
+                </div>
+              </td>
+              ${diasUteis.flatMap(d=>[renderCell(a,d,'Manhã'),renderCell(a,d,'Tarde')])}
+            </tr>`;
+          })}
+        </tbody>
+      </table>
+    </div>`)}
+
+    <${ModalFichaRapidaAQV}
+      open=${!!fichaAlunoId}
+      aluno=${D.alunos.find(x=>x.id===fichaAlunoId)}
+      turmaNome=${turmaObj?.nome||''}
+      onClose=${()=>setFichaAlunoId(null)}
+      reload=${reload}
+      toast=${toast}
+      userName=${userName}
+    />
+    <${ModalObsAQV}
+      open=${!!obsAlunoId}
+      aluno=${D.alunos.find(x=>x.id===obsAlunoId)}
+      turmaNome=${turmaObj?.nome||''}
+      userName=${userName}
+      isAdmin=${isAdmin}
+      isAQV=${isAQV}
+      onClose=${()=>setObsAlunoId(null)}
+      reload=${reload}
+      toast=${toast}
+    />
+  </div>`;
+}
+
+/* ---------- Login ---------- */
+async function sha(s){try{const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('diario:'+s));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}catch(e){return 'p:'+btoa(unescape(encodeURIComponent(s)))}}
+function Login({D,reload,onLogin,onOpenTutorial}){
+  const [modo,setModo]=useState('prof'),[pid,setPid]=useState(''),[aid,setAid]=useState(''),[senha,setSenha]=useState(''),[nome,setNome]=useState(''),[nif,setNif]=useState(''),[s1,setS1]=useState(''),[msg,setMsg]=useState(''),[busy,setBusy]=useState(false);
+  const profs=[...D.professores].sort((a,b)=>a.nome.localeCompare(b.nome));
+  const aqvs=[...(D.aqvs||[])].sort((a,b)=>a.nome.localeCompare(b.nome));
+  const troca=m=>{setModo(m);setMsg('');setSenha('');setS1('')};
+  async function entrar(e){
+    e.preventDefault();setMsg('');
+    if(modo==='admin'){
+      const wait=checkRateLimit('login_admin');
+      if(wait>0)return setMsg(`Muitas tentativas falhas. Aguarde ${wait}s.`);
+      setBusy(true);
+      const ok=await verifyAdminPass(senha);
+      setBusy(false);
+      if(!ok){
+        const {penalty}=registerAuthFailure('login_admin');
+        await logAudit('Segurança','FALHA_LOGIN_ADMIN','Tentativa de login administrativo com senha incorreta');
+        return setMsg(penalty?`Senha incorreta. Bloqueado por ${penalty}s.`:'Senha do administrador incorreta.');
+      }
+      clearAuthFailures('login_admin');
+      await logAudit('Administrador','LOGIN_ADMIN','Acesso administrativo autenticado');
+      return onLogin({tipo:'admin'});
+    }
+    if(modo==='aqv'){
+      const a=aqvs.find(x=>x.id==aid);
+      if(!a)return setMsg('Selecione o Analista AQV ou clique em "1º acesso AQV".');
+      if(!a.senhaHash){troca('primeiro_aqv');setNome(a.nome);setNif(a.nif||'');return setMsg('Você ainda não criou sua senha AQV. Complete o 1º acesso.')}
+      const bucket='login_aqv_'+a.id;
+      const wait=checkRateLimit(bucket);
+      if(wait>0)return setMsg(`Muitas tentativas falhas. Aguarde ${wait}s.`);
+      setBusy(true);
+      const ok=await verifyPassword(senha,a.senhaHash);
+      setBusy(false);
+      if(!ok){
+        const {penalty}=registerAuthFailure(bucket);
+        await logAudit('Segurança','FALHA_LOGIN_AQV',`Senha incorreta para Analista AQV: ${a.nome}`);
+        return setMsg(penalty?`Senha incorreta. Bloqueado por ${penalty}s.`:'Senha incorreta.');
+      }
+      clearAuthFailures(bucket);
+      await logAudit(a.nome,'LOGIN_AQV','Acesso independente ao módulo AQV autenticado');
+      return onLogin({tipo:'aqv',id:a.id});
+    }
+    const p=D.professores.find(x=>x.id==pid);
+    if(!p)return setMsg('Selecione seu nome.');
+    if(!p.senhaHash){troca('primeiro');setNome(p.nome);setNif(p.nif||'');return setMsg('Você ainda não criou sua senha. Complete o 1º acesso.')}
+    const bucket='login_prof_'+p.id;
+    const wait=checkRateLimit(bucket);
+    if(wait>0)return setMsg(`Muitas tentativas falhas. Aguarde ${wait}s.`);
+    setBusy(true);
+    const ok=await verifyPassword(senha,p.senhaHash);
+    if(ok&&!p.senhaHash.startsWith('pbkdf2$')){
+      const upgraded={...p,senhaHash:await hashPasswordPBKDF2(senha)};
+      upgraded._sig=await signRecord('professor',upgraded);
+      await DB.put('professores',upgraded);
+      await reload();
+    }
+    setBusy(false);
+    if(!ok){
+      const {penalty}=registerAuthFailure(bucket);
+      await logAudit('Segurança','FALHA_LOGIN_PROF',`Senha incorreta para docente: ${p.nome}`);
+      return setMsg(penalty?`Senha incorreta. Bloqueado por ${penalty}s.`:'Senha incorreta.');
+    }
+    clearAuthFailures(bucket);
+    await logAudit(p.nome,'LOGIN_PROF','Acesso docente autenticado');
+    onLogin({tipo:'prof',id:p.id});
+  }
+  async function primeiro(e){
+    e.preventDefault();setMsg('');
+    const isAqvFirst=modo==='primeiro_aqv';
+    const n=nome.trim(),f=nif.trim();
+    if(!n||!f)return setMsg('Informe seu Nome completo e NIF cadastrados pelo Administrador.');
+    if(s1.length<6)return setMsg('Por segurança, a senha deve ter ao menos 6 caracteres.');
+    if(s1!==senha)return setMsg('As senhas não conferem.');
+    const wait=checkRateLimit('primeiro_acesso');
+    if(wait>0)return setMsg(`Muitas tentativas falhas. Aguarde ${wait}s.`);
+    setBusy(true);
+    try{
+      const h=await hashPasswordPBKDF2(s1);
+      if(isAqvFirst){
+        const a=aqvs.find(x=>x.nif&&norm(x.nif)===norm(f))||aqvs.find(x=>!x.nif&&norm(x.nome)===norm(n));
+        if(!a){
+          const {penalty}=registerAuthFailure('primeiro_acesso');
+          await logAudit('Segurança','TENTATIVA_CADASTRO_NAO_AUTORIZADO',`Tentativa de 1º acesso AQV sem pré-cadastro do Administrador: ${n} (NIF ${f})`);
+          return setMsg((penalty?`Bloqueado por ${penalty}s. `:'')+'Acesso negado: seu cadastro de Analista AQV ainda não foi realizado. Solicite ao Administrador que efetue seu cadastro primeiro.');
+        }
+        if(a.senhaHash)return setMsg('Este Analista AQV já possui senha definida. Use a opção Entrar.');
+        if(norm(a.nome)!==norm(n)){
+          registerAuthFailure('primeiro_acesso');
+          return setMsg('O nome informado não confere com o cadastro institucional deste NIF.');
+        }
+        clearAuthFailures('primeiro_acesso');
+        const reg={...a,nome:a.nome,nif:f,senhaHash:h,_ativadoEm:new Date().toISOString()};
+        reg._sig=await signRecord('aqv',reg);
+        await DB.put('aqvs',reg);
+        await logAudit(reg.nome,'PRIMEIRO_ACESSO_AQV','Senha inicial ativada para Analista AQV pré-cadastrado pelo Admin');
+        await reload();notifySync('base');onLogin({tipo:'aqv',id:a.id});
+        return;
+      }
+      const p=D.professores.find(x=>x.nif&&norm(x.nif)===norm(f))||D.professores.find(x=>!x.nif&&norm(x.nome)===norm(n));
+      if(!p){
+        const {penalty}=registerAuthFailure('primeiro_acesso');
+        await logAudit('Segurança','TENTATIVA_CADASTRO_NAO_AUTORIZADO',`Tentativa de 1º acesso Docente sem pré-cadastro do Administrador: ${n} (NIF ${f})`);
+        return setMsg((penalty?`Bloqueado por ${penalty}s. `:'')+'Acesso negado: somente o Administrador pode cadastrar usuários. Solicite ao Administrador o seu pré-cadastro com Nome e NIF.');
+      }
+      if(p.senhaHash)return setMsg('Este professor já possui senha definida. Use a opção Entrar.');
+      if(norm(p.nome)!==norm(n)){
+        registerAuthFailure('primeiro_acesso');
+        return setMsg('O nome informado não confere com o cadastro institucional deste NIF.');
+      }
+      clearAuthFailures('primeiro_acesso');
+      const reg={...p,nome:p.nome,nif:f,senhaHash:h,_ativadoEm:new Date().toISOString()};
+      reg._sig=await signRecord('professor',reg);
+      await DB.put('professores',reg);
+      await logAudit(reg.nome,'PRIMEIRO_ACESSO','Senha inicial ativada para docente pré-cadastrado pelo Admin');
+      await reload();notifySync('base');onLogin({tipo:'prof',id:p.id});
+    }catch(err){console.error(err);setMsg('Não foi possível ativar o primeiro acesso.')}
+    finally{setBusy(false)}
+  }
+  const isPrimeiro=modo==='primeiro'||modo==='primeiro_aqv';
+  const aba=(m,t)=>{
+    const ativo=modo===m||(m==='prof'&&modo==='primeiro')||(m==='aqv'&&modo==='primeiro_aqv');
+    const corAtivo=m==='aqv'?'bg-teal-700 text-white':'bg-indigo-700 text-white';
+    return html`<button type="button" onClick=${()=>troca(m)} class=${'flex-1 py-2 rounded-lg text-xs sm:text-sm font-semibold transition '+(ativo?corAtivo:'text-slate-600 hover:bg-slate-200')}>${t}</button>`;
+  };
+  return html`<div class=${'min-h-screen flex items-center justify-center p-4 transition-colors '+(modo==='aqv'||modo==='primeiro_aqv'?'bg-teal-900':'bg-indigo-900')}>
+    <div class="w-full max-w-md bg-white rounded-2xl shadow-xl p-6">
+      <div class="text-center mb-5">
+        <div class="text-4xl">${modo==='aqv'||modo==='primeiro_aqv'?'🩺':'🎓'}</div>
+        <h1 class=${'text-2xl font-bold '+(modo==='aqv'||modo==='primeiro_aqv'?'text-teal-900':'text-indigo-900')}>${modo==='aqv'||modo==='primeiro_aqv'?'Módulo Independente AQV':'Controle de Frequência'}</h1>
+        <p class="text-sm text-slate-500">${isPrimeiro?'1º acesso (somente usuários pré-cadastrados pelo Admin)':modo==='aqv'?'Acesso exclusivo do Analista de Qualidade de Vida':'Acesse o sistema'}</p>
+      </div>
+      <div class="flex gap-1 bg-slate-100 rounded-xl p-1 mb-4">
+        ${aba('prof','Professor')}
+        ${aba('aqv','Analista AQV')}
+        ${aba('admin','Administrador')}
+      </div>
+      <form onSubmit=${isPrimeiro?primeiro:entrar} class="space-y-3">
+        ${modo==='prof'&&html`<label class="block text-sm font-medium">Professor<select class=${inp} value=${pid} onChange=${e=>setPid(e.target.value)}><option value="">Selecione seu nome…</option>${profs.map(p=>html`<option key=${p.id} value=${p.id}>${p.nome}</option>`)}</select></label>`}
+        ${modo==='aqv'&&html`<label class="block text-sm font-medium">Analista AQV<select class=${inp} value=${aid} onChange=${e=>setAid(e.target.value)}><option value="">Selecione seu nome…</option>${aqvs.map(a=>html`<option key=${a.id} value=${a.id}>${a.nome}</option>`)}</select></label>`}
+        ${isPrimeiro&&html`<label class="block text-sm font-medium">Nome Completo<input class=${inp} value=${nome} onChange=${e=>setNome(e.target.value)}/></label>
+          <label class="block text-sm font-medium">NIF / Registro<input class=${inp} value=${nif} onChange=${e=>setNif(e.target.value)}/></label>
+          <label class="block text-sm font-medium">Criar senha<input type="password" autoComplete="new-password" class=${inp} value=${s1} onChange=${e=>setS1(e.target.value)}/></label>`}
+        <label class="block text-sm font-medium">${isPrimeiro?'Confirmar senha':modo==='admin'?'Senha do administrador':'Senha'}<input type="password" autoComplete=${isPrimeiro?'new-password':'current-password'} class=${inp} value=${senha} onChange=${e=>setSenha(e.target.value)}/></label>
+        ${msg&&html`<p role="alert" class="text-sm text-red-700 bg-red-50 rounded-lg px-3 py-2">${msg}</p>`}
+        <button type="submit" disabled=${busy} class=${(modo==='aqv'||modo==='primeiro_aqv'?btn+'bg-teal-700 text-white hover:bg-teal-800':pri)+' w-full text-base disabled:opacity-60'}>${isPrimeiro?'Criar senha e entrar':'Entrar'}</button>
+        ${modo==='prof'&&html`<button type="button" class="w-full text-sm text-indigo-700 font-semibold py-1" onClick=${()=>troca('primeiro')}>1º acesso (já cadastrado pelo Admin) — definir senha</button>`}
+        ${modo==='primeiro'&&html`<button type="button" class="w-full text-sm text-indigo-700 font-semibold py-1" onClick=${()=>troca('prof')}>Já tenho senha — voltar</button>`}
+        ${modo==='aqv'&&html`<button type="button" class="w-full text-sm text-teal-700 font-semibold py-1" onClick=${()=>troca('primeiro_aqv')}>1º acesso AQV (já cadastrado pelo Admin) — definir senha</button>`}
+        ${modo==='primeiro_aqv'&&html`<button type="button" class="w-full text-sm text-teal-700 font-semibold py-1" onClick=${()=>troca('aqv')}>Já tenho senha AQV — voltar</button>`}
+      </form>
+      <div class="mt-4 pt-3 border-t border-slate-100">
+        <button type="button" onClick=${onOpenTutorial} class="w-full rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-semibold text-sm py-2.5 px-3 flex items-center justify-center gap-2 transition">
+          <span>📘</span><span>Tutorial — Como usar o sistema</span>
+        </button>
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---------- App ---------- */
+function App(){
+  const [D,setD]=useState(null),[tab,setTab]=useState(0),[toastMsg,setToast]=useState(null),[erro,setErro]=useState(''),[user,setUser]=useState(null),[syncTick,setSyncTick]=useState(0),[showTut,setShowTut]=useState(false);
+  const reload=useCallback(async()=>setD(await loadBase()),[]);
+  const toast=useCallback((m,t='ok')=>{setToast({m,t});clearTimeout(window.__t);window.__t=setTimeout(()=>setToast(null),3500)},[]);
+
+  useEffect(()=>{(async()=>{try{await DB.open();await seed();await reload()}catch(e){console.error(e);setErro('Não foi possível abrir o banco de dados local neste navegador.')}})()},[reload]);
+
+  /* Timeout de sessão por inatividade (15 minutos) */
+  useEffect(()=>{
+    if(!user)return;
+    let timer;
+    const reset=()=>{
+      clearTimeout(timer);
+      timer=setTimeout(()=>{
+        setUser(null);
+        setTab(0);
+        toast('Sessão encerrada automaticamente após 15 minutos de inatividade.','err');
+      },15*60*1000);
+    };
+    const evs=['mousedown','keydown','touchstart','scroll'];
+    evs.forEach(ev=>window.addEventListener(ev,reset,{passive:true}));
+    reset();
+    return()=>{clearTimeout(timer);evs.forEach(ev=>window.removeEventListener(ev,reset))};
+  },[user,toast]);
+
+  useEffect(()=>{
+    if(!syncChannel)return;
+    const onMsg=e=>{
+      const sc=e.data?.scope||'all';
+      if(sc==='base'||sc==='all')reload();
+      if(sc==='chamadas'||sc==='all')setSyncTick(t=>t+1);
+    };
+    syncChannel.addEventListener('message',onMsg);
+    return()=>syncChannel.removeEventListener('message',onMsg);
+  },[reload]);
+
+  if(erro)return html`<div class="p-8 text-center text-red-700">${erro}</div>`;
+  if(!D)return html`<div class="p-8 text-center text-slate-500">Carregando…</div>`;
+  const invalidProf=user?.tipo==='prof'&&!D.professores.some(p=>p.id===user.id);
+  const invalidAqv=user?.tipo==='aqv'&&!(D.aqvs||[]).some(a=>a.id===user.id);
+  if(!user||invalidProf||invalidAqv){
+    return html`<${React.Fragment}><${Login} D=${D} reload=${reload} onLogin=${u=>{setUser(u);setTab(u.tipo==='admin'?2:u.tipo==='aqv'?5:0)}} onOpenTutorial=${()=>setShowTut(true)}/><${ModalTutorial} open=${showTut} onClose=${()=>setShowTut(false)}/></${React.Fragment}>`;
+  }
+  const admin=user.tipo==='admin';
+  const isAQV=user.tipo==='aqv';
+  const prof=user.tipo==='prof'?D.professores.find(p=>p.id===user.id):null;
+  const aqvUser=isAQV?(D.aqvs||[]).find(a=>a.id===user.id):null;
+  const displayName=admin?'Administrador':isAQV?aqvUser?.nome:prof?.nome;
+
+  // Ambiente independente exclusivo para o Analista AQV
+  if(isAQV){
+    const aqvTabs=[
+      [5,'🩺 Ambiente AQV (Fila & Grade)'],
+      [3,'🧾 Ficha Individual & EPIs'],
+      [1,'📊 Consulta de Frequência']
+    ];
+    return html`<div class="min-h-screen bg-slate-100">
+      <header class="bg-teal-900 text-white sticky top-0 z-20 shadow">
+        <div class="max-w-6xl mx-auto px-4 pt-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h1 class="text-xl font-bold flex items-center gap-2">🩺 Módulo Independente AQV <span class="text-xs font-semibold bg-teal-800 border border-teal-600 px-2 py-0.5 rounded-full">Qualidade de Vida</span></h1>
+            </div>
+            <div class="flex items-center gap-2 text-sm">
+              <button type="button" onClick=${()=>setShowTut(true)} title="Abrir Tutorial" class="rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 px-3 py-1.5 font-bold shrink-0 flex items-center gap-1.5 shadow-sm transition">
+                <span>📘</span><span class="hidden sm:inline">Tutorial</span>
+              </button>
+              <div class="text-right truncate max-w-[38vw]">
+                <div class="text-teal-100 font-semibold truncate">${aqvUser.nome}</div>
+                <div class="text-[11px] text-teal-300 truncate">Analista AQV · NIF ${aqvUser.nif||'—'}</div>
+              </div>
+              <button class="rounded-lg bg-teal-700 hover:bg-teal-600 px-3 py-1.5 font-semibold shrink-0" onClick=${()=>{setUser(null);setTab(0)}}>Sair</button>
+            </div>
+          </div>
+          <nav class="flex gap-1 mt-2 overflow-x-auto">
+            ${aqvTabs.map(([idx,lbl])=>html`<button key=${idx} onClick=${()=>setTab(idx)} class=${'whitespace-nowrap px-4 py-2.5 rounded-t-lg text-sm font-semibold '+(tab===idx?'bg-slate-100 text-teal-900':'text-teal-100 hover:bg-teal-800')}>${lbl}</button>`)}
+          </nav>
+        </div>
+      </header>
+      <main class="max-w-6xl mx-auto p-3 sm:p-5">
+        ${tab===5&&html`<${AcompanhamentoAQV} D=${D} reload=${reload} toast=${toast} userName=${aqvUser.nome} isAdmin=${false} isAQV=${true} syncTick=${syncTick}/>`}
+        ${tab===3&&html`<${Ficha} D=${D} reload=${reload} toast=${toast} userName=${aqvUser.nome}/>`}
+        ${tab===1&&html`<${Consulta} D=${D} toast=${toast} syncTick=${syncTick} userName=${aqvUser.nome}/>`}
+      </main>
+      ${toastMsg&&html`<div role="status" class=${'fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-5 py-3 rounded-xl shadow-lg text-white font-medium max-w-[90vw] '+(toastMsg.t==='err'?'bg-red-700':'bg-emerald-700')}>${toastMsg.t==='err'?'⚠ ':'✓ '}${toastMsg.m}</div>`}
+      <${ModalTutorial} open=${showTut} onClose=${()=>setShowTut(false)}/>
+    </div>`;
+  }
+
+  // Ambiente Docente e Administrador (funcionalidades originais preservadas integralmente + Grade de Frequência AQV para chamada)
+  const tabs=[
+    [0,'📋 Frequência'],
+    [6,'📅 Grade de Frequência (AQV)'],
+    [1,'📊 Consulta e Relatórios'],
+    ...(admin?[[2,'⚙️ Gestão e Importação']]:[]),
+    [3,'🧾 Ficha Individual'],
+    [4,'📝 Observações e Ocorrências'],
+    ...(admin?[[5,'🩺 Módulo AQV (Visão Admin)']]:[])
+  ];
+  return html`<div class="min-h-screen">
+    <header class="bg-indigo-900 text-white sticky top-0 z-20 shadow">
+      <div class="max-w-6xl mx-auto px-4 pt-3"><div class="flex items-center justify-between gap-2"><h1 class="text-xl font-bold">🎓 Controle de Frequência</h1>
+        <div class="flex items-center gap-2 text-sm">
+          <button type="button" onClick=${()=>setShowTut(true)} title="Abrir Tutorial de Operação" class="rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 px-3 py-1.5 font-bold shrink-0 flex items-center gap-1.5 shadow-sm transition">
+            <span>📘</span><span class="hidden sm:inline">Tutorial</span>
+          </button>
+          <div class="text-right truncate max-w-[38vw]"><div class="text-indigo-100 truncate">${displayName}</div>${!admin&&prof?.email&&html`<div class="text-[11px] text-indigo-300 truncate">${prof.email}</div>`}</div>
+          <button class="rounded-lg bg-indigo-700 hover:bg-indigo-600 px-3 py-1.5 font-semibold shrink-0" onClick=${()=>{setUser(null);setTab(0)}}>Sair</button>
+        </div></div>
+        <nav class="flex gap-1 mt-2 overflow-x-auto">${tabs.map(([idx,lbl])=>html`<button key=${idx} onClick=${()=>setTab(idx)} class=${'whitespace-nowrap px-4 py-2.5 rounded-t-lg text-sm font-semibold '+(tab===idx?'bg-slate-100 text-indigo-900':'text-indigo-100 hover:bg-indigo-800')}>${lbl}</button>`)}</nav></div>
+    </header>
+    <main class="max-w-6xl mx-auto p-3 sm:p-5">
+      ${tab===0&&html`<${Chamada} D=${D} reload=${reload} toast=${toast} fixoProf=${prof?.id} isAdmin=${admin} userName=${displayName} syncTick=${syncTick}/>`}
+      ${tab===1&&html`<${Consulta} D=${D} toast=${toast} syncTick=${syncTick} userName=${displayName}/>`}
+      ${tab===2&&admin&&html`<${Gestao} D=${D} reload=${reload} toast=${toast} isAdmin=${admin}/>`}
+      ${tab===3&&html`<${Ficha} D=${D} reload=${reload} toast=${toast} userName=${displayName}/>`}
+      ${tab===4&&html`<${Ocorrencias} D=${D} reload=${reload} toast=${toast} nome=${prof?.nome} isAdmin=${admin}/>`}
+      ${tab===5&&admin&&html`<${AcompanhamentoAQV} D=${D} reload=${reload} toast=${toast} userName=${displayName} isAdmin=${true} isAQV=${false} initialSubModulo="fila" syncTick=${syncTick}/>`}
+      ${tab===6&&html`<${AcompanhamentoAQV} D=${D} reload=${reload} toast=${toast} userName=${displayName} isAdmin=${admin} isAQV=${false} fixoProf=${prof?.id} initialSubModulo="grade" syncTick=${syncTick}/>`}
+    </main>
+    ${toastMsg&&html`<div role="status" class=${'fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-5 py-3 rounded-xl shadow-lg text-white font-medium max-w-[90vw] '+(toastMsg.t==='err'?'bg-red-700':'bg-emerald-700')}>${toastMsg.t==='err'?'⚠ ':'✓ '}${toastMsg.m}</div>`}
+    <${ModalTutorial} open=${showTut} onClose=${()=>setShowTut(false)}/>
+  </div>`;
+}
+ReactDOM.createRoot(document.getElementById('root')).render(html`<${App}/>`);
+</script>
+</body>
+</html>
